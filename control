@@ -1,0 +1,9 @@
+Package: com.user.reddithelper
+Name: RedditHelper
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: Skips the NSFW community roadblock in Reddit and logs data for further features
+Maintainer: you
+Author: you
+Section: Tweaks
+Depends: mobilesubstrate
