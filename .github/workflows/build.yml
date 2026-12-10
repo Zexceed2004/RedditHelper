@@ -11,7 +11,7 @@
   },
   "jobs": {
     "build": {
-      "runs-on": "macos-15",
+      "runs-on": "macos-15-intel",
       "steps": [
         {
           "uses": "actions/checkout@v4"
@@ -26,15 +26,14 @@
         },
         {
           "name": "Build rootless deb",
-          "working-directory": "RedditHelper",
-          "run": "gmake package FINALPACKAGE=1 THEOS=\"$HOME/theos\""
+          "run": "d=\"$(dirname \"$(find . -maxdepth 2 -name Makefile -not -path './.git/*' | head -1)\")\" && echo \"Building in $d\" && cd \"$d\" && gmake package FINALPACKAGE=1 THEOS=\"$HOME/theos\""
         },
         {
           "name": "Upload deb",
           "uses": "actions/upload-artifact@v4",
           "with": {
             "name": "RedditHelper-deb",
-            "path": "RedditHelper/packages/*.deb"
+            "path": "**/packages/*.deb"
           }
         }
       ]
