@@ -1,22 +1,43 @@
-name: Build rootless deb
-on:
-  workflow_dispatch:
-  push:
-jobs:
-  build:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install tools
-        run: brew install ldid dpkg make
-      - name: Install Theos
-        run: |
-          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
-          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
-      - name: Build
-        run: gmake package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
-      - name: Upload deb
-        uses: actions/upload-artifact@v4
-        with:
-          name: RedditHelper-deb
-          path: packages/*.deb
+{
+  "name": "Build RedditHelper deb",
+  "on": {
+    "workflow_dispatch": {},
+    "push": {
+      "branches": [
+        "main",
+        "master"
+      ]
+    }
+  },
+  "jobs": {
+    "build": {
+      "runs-on": "macos-15",
+      "steps": [
+        {
+          "uses": "actions/checkout@v4"
+        },
+        {
+          "name": "Install build tools",
+          "run": "brew install ldid make dpkg xz"
+        },
+        {
+          "name": "Install Theos",
+          "run": "git clone --recursive https://github.com/theos/theos.git \"$HOME/theos\" && echo \"THEOS=$HOME/theos\" >> \"$GITHUB_ENV\""
+        },
+        {
+          "name": "Build rootless deb",
+          "working-directory": "RedditHelper",
+          "run": "gmake package FINALPACKAGE=1 THEOS=\"$HOME/theos\""
+        },
+        {
+          "name": "Upload deb",
+          "uses": "actions/upload-artifact@v4",
+          "with": {
+            "name": "RedditHelper-deb",
+            "path": "RedditHelper/packages/*.deb"
+          }
+        }
+      ]
+    }
+  }
+}
