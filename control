@@ -1,0 +1,9 @@
+Package: com.user.reddithelper
+Name: RedditHelper
+Version: 0.7.0
+Architecture: iphoneos-arm64
+Description: Reddit helper: skip NSFW popup, same-subreddit player, RedGifs original video, per-comment copy text, no comment collapse, save Reddit GIFs as .gif
+Maintainer: you
+Author: you
+Section: Tweaks
+Depends: mobilesubstrate
