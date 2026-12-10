@@ -210,6 +210,36 @@ static NSData *RHSyncFetch(NSURLRequest *req) {
     return out;
 }
 
+// Posts the app already loaded for its own feeds (FeedPostDetailsByIds / RecommendedMedia).
+// Used to build a swipe list for NSFW seeds, where Reddit's recommended feed returns SFW posts only.
+static NSMutableDictionary *gNodeCache;     // post id -> @{@"n": node, @"rec": BOOL}
+static NSMutableArray *gNodeOrder;          // ids, in the order the app loaded them
+
+static void RHCacheNode(NSDictionary *node, BOOL isRecNode) {
+    NSString *nid = node[@"id"];
+    if (![nid isKindOfClass:[NSString class]]) return;
+    @synchronized (RHLock()) {
+        if (!gNodeCache) { gNodeCache = [NSMutableDictionary dictionary]; gNodeOrder = [NSMutableArray array]; }
+        if (!gNodeCache[nid]) {
+            [gNodeOrder addObject:nid];
+            if (gNodeOrder.count > 800) {
+                for (NSUInteger i = 0; i < 200; i++) [gNodeCache removeObjectForKey:gNodeOrder[i]];
+                [gNodeOrder removeObjectsInRange:NSMakeRange(0, 200)];
+            }
+        }
+        gNodeCache[nid] = @{@"n": node, @"rec": @(isRecNode)};
+    }
+}
+
+static BOOL RHNodeIsVideoish(NSDictionary *node) {
+    id media = node[@"media"];
+    if (![media isKindOfClass:[NSDictionary class]]) return NO;
+    NSData *d = [NSJSONSerialization dataWithJSONObject:media options:0 error:nil];
+    if (!d) return NO;
+    NSString *s = [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] lowercaseString];
+    return [s containsString:@"streaming"] || [s containsString:@".mp4"] || [s containsString:@"m3u8"] || [s containsString:@"hls"];
+}
+
 static NSURLRequest *RHPagedRequest(NSURLRequest *req, NSString *after, NSInteger pageSize, NSString *sort) {
     if (!req.HTTPBody.length) return nil;
     id j = [NSJSONSerialization JSONObjectWithData:req.HTTPBody options:NSJSONReadingMutableContainers error:nil];
@@ -597,36 +627,6 @@ static void RHPrefetchRedgifs(NSString *rid) {
         RHLookupRedgifsSync(rid);
         dispatch_semaphore_signal(sem);
     });
-}
-
-// Posts the app already loaded for its own feeds (FeedPostDetailsByIds / RecommendedMedia).
-// Used to build a swipe list for NSFW seeds, where Reddit's recommended feed returns SFW posts only.
-static NSMutableDictionary *gNodeCache;     // post id -> @{@"n": node, @"rec": BOOL}
-static NSMutableArray *gNodeOrder;          // ids, in the order the app loaded them
-
-static void RHCacheNode(NSDictionary *node, BOOL isRecNode) {
-    NSString *nid = node[@"id"];
-    if (![nid isKindOfClass:[NSString class]]) return;
-    @synchronized (RHLock()) {
-        if (!gNodeCache) { gNodeCache = [NSMutableDictionary dictionary]; gNodeOrder = [NSMutableArray array]; }
-        if (!gNodeCache[nid]) {
-            [gNodeOrder addObject:nid];
-            if (gNodeOrder.count > 800) {
-                for (NSUInteger i = 0; i < 200; i++) [gNodeCache removeObjectForKey:gNodeOrder[i]];
-                [gNodeOrder removeObjectsInRange:NSMakeRange(0, 200)];
-            }
-        }
-        gNodeCache[nid] = @{@"n": node, @"rec": @(isRecNode)};
-    }
-}
-
-static BOOL RHNodeIsVideoish(NSDictionary *node) {
-    id media = node[@"media"];
-    if (![media isKindOfClass:[NSDictionary class]]) return NO;
-    NSData *d = [NSJSONSerialization dataWithJSONObject:media options:0 error:nil];
-    if (!d) return NO;
-    NSString *s = [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] lowercaseString];
-    return [s containsString:@"streaming"] || [s containsString:@".mp4"] || [s containsString:@"m3u8"] || [s containsString:@"hls"];
 }
 
 static void RHIndexResponse(NSData *data) {
