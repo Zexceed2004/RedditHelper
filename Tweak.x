@@ -267,11 +267,6 @@ static BOOL RHFeedLooksValid(NSData *d) {
     return root && RHFeedConn(root) != nil;
 }
 
-static void RHStopPaging(NSMutableDictionary *conn) {
-    id pi = conn[@"pageInfo"];
-    if ([pi isKindOfClass:[NSMutableDictionary class]]) ((NSMutableDictionary *)pi)[@"hasNextPage"] = @NO;
-}
-
 // Builds the swipe list: [current post] + posts of the same subreddit. When the server has (almost)
 // no other posts of that subreddit, the list is filled with Reddit's related posts of the same kind
 // (same NSFW-ness, no ads) instead, so the player always has something to swipe to.
