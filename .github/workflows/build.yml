@@ -1,5 +1,5 @@
 {
-  "name": "Build RedditHelper deb",
+  "name": "Build RedditHelper",
   "on": {
     "workflow_dispatch": {},
     "push": {
@@ -25,15 +25,15 @@
           "run": "git clone --recursive https://github.com/theos/theos.git \"$HOME/theos\" && echo \"THEOS=$HOME/theos\" >> \"$GITHUB_ENV\""
         },
         {
-          "name": "Build rootless deb",
-          "run": "d=\"$(dirname \"$(find . -maxdepth 2 -name Makefile -not -path './.git/*' | head -1)\")\" && echo \"Building in $d\" && cd \"$d\" && gmake package FINALPACKAGE=1 THEOS=\"$HOME/theos\""
+          "name": "Build dylib and deb",
+          "run": "set -e\nd=.; [ -f Makefile ] || d=\"$(dirname \"$(find . -maxdepth 2 -name Makefile -not -path './.git/*' | head -1)\")\"\necho \"Building in $d\"\ncd \"$d\"\ngmake package FINALPACKAGE=1 THEOS=\"$HOME/theos\"\nmkdir -p \"$GITHUB_WORKSPACE/out\"\ncp packages/*.deb \"$GITHUB_WORKSPACE/out/\" || true\ndylib=\"$(find .theos/obj -name RedditHelper.dylib | head -1)\"\necho \"dylib: $dylib\"\ncp \"$dylib\" \"$GITHUB_WORKSPACE/out/RedditHelper.dylib\"\ncd \"$GITHUB_WORKSPACE/out\"\necho \"--- before\"; otool -L RedditHelper.dylib\nfor old in $(otool -L RedditHelper.dylib | tail -n +2 | awk '{print $1}' | grep -iE 'substrate|substitute|ellekit' || true); do\n  install_name_tool -change \"$old\" \"@rpath/CydiaSubstrate.framework/CydiaSubstrate\" RedditHelper.dylib\ndone\ninstall_name_tool -id \"@rpath/RedditHelper.dylib\" RedditHelper.dylib\ninstall_name_tool -add_rpath \"@executable_path/Frameworks\" RedditHelper.dylib || true\nldid -S RedditHelper.dylib\necho \"--- after\"; otool -L RedditHelper.dylib\nls -la"
         },
         {
-          "name": "Upload deb",
+          "name": "Upload",
           "uses": "actions/upload-artifact@v4",
           "with": {
-            "name": "RedditHelper-deb",
-            "path": "**/packages/*.deb"
+            "name": "RedditHelper",
+            "path": "out/*"
           }
         }
       ]
