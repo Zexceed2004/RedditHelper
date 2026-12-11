@@ -12,17 +12,19 @@
 #import <Photos/Photos.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import "RHCommon.h"
 
 // ---------------- settings ----------------
-static const BOOL kAutoSkipNSFWPopup  = YES;
-static const BOOL kSameSubredditOnly  = YES;
-static const BOOL kRedgifsOriginal    = YES;
-static const BOOL kCopyText           = YES;
-static const BOOL kNoCommentCollapse  = YES;
-static const BOOL kGifDownload        = YES;
-static const BOOL kLogScreens         = YES;
-static const BOOL kLogNetwork         = YES;
-static const BOOL kLogVideoURLs       = YES;
+#define kAutoSkipNSFWPopup  RHPrefBool(RHK_SKIP_NSFW)
+#define kSameSubredditOnly  RHPrefBool(RHK_SAME_SUB)
+#define kSameSubNSFWFetch   RHPrefBool(RHK_SAME_SUB_NSFW)
+#define kRedgifsOriginal    RHPrefBool(RHK_REDGIFS)
+#define kCopyText           RHPrefBool(RHK_COPY_TEXT)
+#define kNoCommentCollapse  RHPrefBool(RHK_NO_COLLAPSE)
+#define kGifDownload        RHPrefBool(RHK_GIF_DL)
+#define kLogScreens         RHPrefBool(RHK_DEBUG_LOG)
+#define kLogNetwork         RHPrefBool(RHK_DEBUG_LOG)
+#define kLogVideoURLs       RHPrefBool(RHK_DEBUG_LOG)
 
 // ---------------- logging ----------------
 static dispatch_queue_t RHQueue(void) {
@@ -32,16 +34,20 @@ static dispatch_queue_t RHQueue(void) {
     return q;
 }
 
-static void RHLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
-static void RHLog(NSString *fmt, ...) {
+NSString *RHLogPath(void) {
+    NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    return dir ? [dir stringByAppendingPathComponent:@"RedditHelper.log"] : @"";
+}
+
+void RHLog(NSString *fmt, ...) {
+    if (!RHPrefBool(RHK_DEBUG_LOG)) return;
     va_list args;
     va_start(args, fmt);
     NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
     va_end(args);
     dispatch_async(RHQueue(), ^{
-        NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        if (!dir) return;
-        NSString *path = [dir stringByAppendingPathComponent:@"RedditHelper.log"];
+        NSString *path = RHLogPath();
+        if (!path.length) return;
         NSFileManager *fm = [NSFileManager defaultManager];
         NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
         if ([attrs fileSize] > 1000000) [fm removeItemAtPath:path error:nil];
@@ -65,7 +71,7 @@ static NSObject *RHLock(void) {
 }
 
 // ---------------- view helpers ----------------
-static void RHCollectViews(UIView *v, NSMutableArray *out, int depth) {
+void RHCollectViews(UIView *v, NSMutableArray *out, int depth) {
     if (!v || depth > 30 || out.count > 3000) return;
     [out addObject:v];
     for (UIView *s in v.subviews) RHCollectViews(s, out, depth + 1);
@@ -76,7 +82,7 @@ static void RHCollectViews(UIView *v, NSMutableArray *out, int depth) {
 // body text and two BaseButton (UIButton) views: Go Back / Continue.
 static CFAbsoluteTime gLastPopupSkip = 0;
 
-static NSString *RHTextOfView(UIView *v) {
+NSString *RHTextOfView(UIView *v) {
     NSString *t = nil;
     if ([v isKindOfClass:[UILabel class]]) t = ((UILabel *)v).text;
     else if ([v isKindOfClass:[UITextView class]]) t = ((UITextView *)v).text;
@@ -240,6 +246,168 @@ static BOOL RHNodeIsVideoish(NSDictionary *node) {
     return [s containsString:@"streaming"] || [s containsString:@".mp4"] || [s containsString:@"m3u8"] || [s containsString:@"hls"];
 }
 
+// ---------------- swipe list straight from the subreddit (NSFW communities) ----------------
+static NSURLRequest *gDetailsTemplate;     // the app's latest FeedPostDetailsByIds request (replayed for other post ids)
+static NSString *gAuthHeader;
+static NSString *gUserAgent;
+
+static void RHNoteGqlRequest(NSURLRequest *req, NSString *op) {
+    if (![req.URL.host.lowercaseString hasPrefix:@"gql"]) return;
+    NSString *a = [req valueForHTTPHeaderField:@"Authorization"];
+    NSString *ua = [req valueForHTTPHeaderField:@"User-Agent"];
+    @synchronized (RHLock()) {
+        if (a.length) gAuthHeader = a;
+        if (ua.length) gUserAgent = ua;
+        if ([op isEqualToString:@"FeedPostDetailsByIds"] && req.HTTPBody.length) gDetailsTemplate = [req copy];
+    }
+}
+
+static BOOL RHIsHarvestOp(NSString *op) {
+    return [op hasPrefix:@"PostInfoById"] || [op isEqualToString:@"CommentById"] || [op hasSuffix:@"FeedSdui"] ||
+           [op isEqualToString:@"RecommendedMedia"] || [op isEqualToString:@"FeedPostDetailsByIds"];
+}
+
+static NSData *RHRestGet(NSString *pathAndQuery) {
+    NSString *auth = nil, *ua = nil;
+    @synchronized (RHLock()) { auth = gAuthHeader; ua = gUserAgent; }
+    if (!auth.length) return nil;
+    NSURL *u = [NSURL URLWithString:[@"https://oauth.reddit.com" stringByAppendingString:pathAndQuery]];
+    if (!u) return nil;
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:u cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:5];
+    [r setValue:auth forHTTPHeaderField:@"Authorization"];
+    if (ua.length) [r setValue:ua forHTTPHeaderField:@"User-Agent"];
+    return RHSyncFetch(r);
+}
+
+static NSString *RHCleanSubName(id n) {
+    if (![n isKindOfClass:[NSString class]]) return nil;
+    NSString *s = n;
+    if ([s hasPrefix:@"r/"]) s = [s substringFromIndex:2];
+    NSCharacterSet *bad = [[NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"] invertedSet];
+    return (s.length && [s rangeOfCharacterFromSet:bad].location == NSNotFound) ? s : nil;
+}
+
+static NSString *RHSubredditNameForSeed(NSString *seed, NSString *currentPost) {
+    NSMutableArray *nodes = [NSMutableArray array];
+    @synchronized (RHLock()) {
+        NSDictionary *cur = currentPost ? gNodeCache[currentPost] : nil;
+        if (cur) [nodes addObject:cur[@"n"]];
+        NSUInteger n = 0;
+        for (NSString *k in gNodeOrder.reverseObjectEnumerator) {
+            NSDictionary *en = gNodeCache[k];
+            if (en) [nodes addObject:en[@"n"]];
+            if (++n > 300) break;
+        }
+    }
+    for (NSDictionary *node in nodes) {
+        id sr = [node isKindOfClass:[NSDictionary class]] ? node[@"subreddit"] : nil;
+        if (![sr isKindOfClass:[NSDictionary class]] || ![sr[@"id"] isEqual:seed]) continue;
+        NSString *name = RHCleanSubName(sr[@"name"]) ?: RHCleanSubName(sr[@"prefixedName"]) ?: RHCleanSubName(sr[@"displayName"]);
+        if (name) return name;
+    }
+    NSData *d = RHRestGet([NSString stringWithFormat:@"/api/info?id=%@&raw_json=1", seed]);
+    id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    id kids = [j isKindOfClass:[NSDictionary class]] ? j[@"data"][@"children"] : nil;
+    id first = [kids isKindOfClass:[NSArray class]] ? [kids firstObject] : nil;
+    return [first isKindOfClass:[NSDictionary class]] ? RHCleanSubName(first[@"data"][@"display_name"]) : nil;
+}
+
+static NSArray<NSString *> *RHRestSubredditPostIds(NSString *sub, int wantNsfw, BOOL wantVideo) {
+    NSData *d = RHRestGet([NSString stringWithFormat:@"/r/%@/hot?limit=100&raw_json=1&include_over_18=on", sub]);
+    id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    id kids = [j isKindOfClass:[NSDictionary class]] ? j[@"data"][@"children"] : nil;
+    NSMutableArray *ids = [NSMutableArray array];
+    if (![kids isKindOfClass:[NSArray class]]) return ids;
+    for (id c in kids) {
+        NSDictionary *p = [c isKindOfClass:[NSDictionary class]] ? c[@"data"] : nil;
+        if (![p isKindOfClass:[NSDictionary class]]) continue;
+        NSString *name = p[@"name"];
+        if (![name isKindOfClass:[NSString class]] || ![name hasPrefix:@"t3_"]) continue;
+        if ([p[@"stickied"] boolValue]) continue;
+        BOOL nsfw = [p[@"over_18"] boolValue];
+        if (wantNsfw >= 0 && (nsfw ? 1 : 0) != wantNsfw) continue;
+        if (wantVideo) {
+            NSString *dom = [p[@"domain"] isKindOfClass:[NSString class]] ? [p[@"domain"] lowercaseString] : @"";
+            NSString *hint = [p[@"post_hint"] isKindOfClass:[NSString class]] ? p[@"post_hint"] : @"";
+            BOOL vid = [p[@"is_video"] boolValue] || [hint containsString:@"video"] || [dom containsString:@"redgifs"] || [dom isEqualToString:@"v.redd.it"];
+            if (!vid) continue;
+        }
+        [ids addObject:name];
+    }
+    return ids;
+}
+
+// Loads full post nodes (the app's own format) for the ids by replaying the app's FeedPostDetailsByIds request.
+static NSArray<NSDictionary *> *RHFetchPostNodes(NSArray<NSString *> *ids) {
+    NSURLRequest *tpl = nil;
+    @synchronized (RHLock()) { tpl = gDetailsTemplate; }
+    NSMutableArray *nodes = [NSMutableArray array];
+    if (!tpl.HTTPBody.length || !ids.count) return nodes;
+    for (NSUInteger i = 0; i < ids.count && i < 60; i += 30) {
+        NSArray *chunk = [ids subarrayWithRange:NSMakeRange(i, MIN((NSUInteger)30, ids.count - i))];
+        id j = [NSJSONSerialization JSONObjectWithData:tpl.HTTPBody options:NSJSONReadingMutableContainers error:nil];
+        if (![j isKindOfClass:[NSMutableDictionary class]]) break;
+        NSMutableDictionary *vars = j[@"variables"];
+        if (![vars isKindOfClass:[NSMutableDictionary class]]) break;
+        BOOL replaced = NO;
+        for (NSString *k in [vars allKeys]) {
+            id v = vars[k];
+            if ([v isKindOfClass:[NSArray class]] && [v count] && [[v firstObject] isKindOfClass:[NSString class]] && [[v firstObject] hasPrefix:@"t3_"]) {
+                vars[k] = chunk; replaced = YES; break;
+            }
+        }
+        if (!replaced) { RHLog(@"swipe-rest: details request has no post-id list"); break; }
+        NSData *body = [NSJSONSerialization dataWithJSONObject:j options:0 error:nil];
+        if (!body) break;
+        NSMutableURLRequest *m = [tpl mutableCopy];
+        m.timeoutInterval = 6;
+        m.HTTPBody = body;
+        [m setValue:nil forHTTPHeaderField:@"Content-Length"];
+        NSData *d = RHSyncFetch(m);
+        id root = d ? [NSJSONSerialization JSONObjectWithData:d options:NSJSONReadingMutableContainers error:nil] : nil;
+        id posts = [root isKindOfClass:[NSDictionary class]] ? root[@"data"][@"postsInfoByIds"] : nil;
+        if ([posts isKindOfClass:[NSArray class]]) for (id p in posts) if ([p isKindOfClass:[NSDictionary class]]) [nodes addObject:p];
+    }
+    return nodes;
+}
+
+// Appends edges for posts of the subreddit `seed` (same NSFW-ness as the current post) to `out`.
+static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used, NSString *seed, NSString *currentPost,
+                                         int curNsfw, BOOL wantVideo, NSDictionary *refEdge, NSDictionary *refNode) {
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    NSString *sub = RHSubredditNameForSeed(seed, currentPost);
+    if (!sub.length) { RHLog(@"swipe-rest: no subreddit name for %@", seed); return 0; }
+    if (CFAbsoluteTimeGetCurrent() - t0 > 5.5) { RHLog(@"swipe-rest: too slow, giving up"); return 0; }
+    NSMutableArray *ids = [NSMutableArray array];
+    for (NSString *pid in RHRestSubredditPostIds(sub, curNsfw, wantVideo)) {
+        if ([used containsObject:pid] || [pid isEqualToString:currentPost]) continue;
+        [ids addObject:pid];
+        if (ids.count >= 45) break;
+    }
+    if (CFAbsoluteTimeGetCurrent() - t0 > 7.5) { RHLog(@"swipe-rest: too slow, giving up"); return 0; }
+    NSArray *nodes = RHFetchPostNodes(ids);
+    NSSet *refKeys = [NSSet setWithArray:[refNode allKeys]];
+    NSUInteger added = 0;
+    for (NSDictionary *node in nodes) {
+        NSString *nid = node[@"id"];
+        if (![nid isKindOfClass:[NSString class]] || [used containsObject:nid]) continue;
+        NSMutableSet *missing = [refKeys mutableCopy];
+        [missing minusSet:[NSSet setWithArray:[node allKeys]]];
+        if (missing.count > 8) continue;
+        NSMutableDictionary *ad = [node mutableCopy];
+        for (NSString *k in missing) ad[k] = [NSNull null];
+        NSMutableDictionary *edge = [refEdge mutableCopy];
+        edge[@"node"] = ad;
+        [out addObject:edge];
+        [used addObject:nid];
+        RHCacheNode(node, YES);
+        added++;
+    }
+    RHLog(@"swipe-rest: r/%@ nsfw=%d video=%d ids=%lu nodes=%lu added=%lu (%.2fs)", sub, curNsfw, wantVideo,
+          (unsigned long)ids.count, (unsigned long)nodes.count, (unsigned long)added, CFAbsoluteTimeGetCurrent() - t0);
+    return added;
+}
+
 static NSURLRequest *RHPagedRequest(NSURLRequest *req, NSString *after, NSInteger pageSize, NSString *sort) {
     if (!req.HTTPBody.length) return nil;
     id j = [NSJSONSerialization JSONObjectWithData:req.HTTPBody options:NSJSONReadingMutableContainers error:nil];
@@ -382,10 +550,24 @@ static NSData *RHFilterRecommended(NSURLRequest *req, NSData *data) {
         if (currentEdge) { [out addObject:currentEdge]; if (currentPost) [used addObject:currentPost]; }
         for (NSDictionary *e in same) { [out addObject:e]; NSString *i = e[@"node"][@"id"]; if (i) [used addObject:i]; }
 
+        // Reddit's recommended feed leaves out most posts of NSFW subreddits. Ask Reddit for the subreddit's own
+        // posts instead and load them in the exact format the app uses for feed posts.
+        NSUInteger fromRest = 0;
+        if (kSameSubNSFWFetch && same.count < 6 && refEdge && seeds.count == 1) {
+            if (curNsfw < 0 && currentPost) {
+                NSDictionary *ce = nil;
+                @synchronized (RHLock()) { ce = gNodeCache[currentPost]; }
+                if (ce) curNsfw = [ce[@"n"][@"isNsfw"] boolValue] ? 1 : 0;
+            }
+            fromRest = RHAppendSubredditPosts(out, used, seeds[0], currentPost, curNsfw,
+                                              [ctx[@"postType"] isKindOfClass:[NSString class]] && [ctx[@"postType"] isEqualToString:@"VIDEO"],
+                                              refEdge, refNode);
+        }
+
         // Not enough posts of this subreddit from the server (NSFW seeds): use posts the app itself
         // already loaded (home / subreddit feed), same NSFW-ness, same subreddit first.
         NSUInteger fromCache = 0;
-        if (same.count < 4 && refEdge) {
+        if (same.count + fromRest < 4 && refEdge) {
             NSDictionary *curEntry = nil;
             NSArray *order = nil;
             @synchronized (RHLock()) { curEntry = currentPost ? gNodeCache[currentPost] : nil; order = [gNodeOrder copy]; }
@@ -439,7 +621,7 @@ static NSData *RHFilterRecommended(NSURLRequest *req, NSData *data) {
 
         // Reddit's own related posts (only the kind that matches the current post's NSFW-ness).
         BOOL usedRelated = NO;
-        if (same.count + fromCache < 4 && curNsfw >= 0) {
+        if (same.count + fromRest + fromCache < 4 && curNsfw >= 0) {
             usedRelated = YES;
             NSUInteger n = 0;
             for (NSDictionary *r in related) { if (([r[@"nsfw"] boolValue] ? 1 : 0) != curNsfw) continue; [out addObject:r[@"edge"]]; if (++n >= 30) break; }
@@ -450,9 +632,9 @@ static NSData *RHFilterRecommended(NSURLRequest *req, NSData *data) {
             return data;
         }
         conn[@"edges"] = out;
-        if (fromCache > 0) RHStopPaging(conn);          // Reddit's next page would be SFW posts again
-        RHLog(@"filter: final %lu (same %lu, cache %lu, related %d) after %d extra pages", (unsigned long)out.count,
-              (unsigned long)same.count, (unsigned long)fromCache, usedRelated, pages);
+        if (fromCache > 0 || fromRest > 0) RHStopPaging(conn);          // Reddit's next page would be SFW posts again
+        RHLog(@"filter: final %lu (same %lu, subreddit %lu, cache %lu, related %d) after %d extra pages", (unsigned long)out.count,
+              (unsigned long)same.count, (unsigned long)fromRest, (unsigned long)fromCache, usedRelated, pages);
         NSData *res = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
         return res ?: data;
     } @catch (NSException *e) {
@@ -997,6 +1179,7 @@ static void RHNeuterCommentCell(UIView *cell) {
 static __weak AVPlayer *gGifPlayer;
 static NSString *gGifPlayerId;
 static NSString *gMenuGifId;
+static CFAbsoluteTime gMenuGifAt;
 static const void *kGifRowKey = &kGifRowKey;
 static BOOL RHCellShowsDownloadGif(UIView *cell);
 
@@ -1109,7 +1292,8 @@ static NSURL *RHGifForVideoFile(NSURL *video) {
     if (!kGifDownload || ![video isKindOfClass:[NSURL class]] || !video.isFileURL) return nil;
     RHLog(@"photos: save video %@", video.path);
     NSString *gid = RHGifIdFromFile(video);
-    if (!gid && RHFileHasNoAudio(video)) gid = RHRecentGifId();     // fallback: gif requested a moment ago
+    // only when the share sheet just identified the GIF that is on screen (never "the gif requested last")
+    if (!gid && RHFileHasNoAudio(video) && gMenuGifId.length && CFAbsoluteTimeGetCurrent() - gMenuGifAt < 180) gid = gMenuGifId;
     if (!gid) return nil;
     return RHFetchGif(gid);
 }
@@ -1147,46 +1331,269 @@ static void RHNoteGifPlayer(AVPlayer *p) {
     }
 }
 
-static BOOL RHViewLooksAnimatedGif(UIView *v) {
-    if (![v isKindOfClass:[UIImageView class]]) return NO;
-    UIImageView *iv = (UIImageView *)v;
-    if (iv.hidden || iv.alpha < 0.05 || !iv.window) return NO;
-    if (iv.bounds.size.width * iv.bounds.size.height < 20000) return NO;
-    if (iv.image.images.count > 1 || iv.animationImages.count > 1) return YES;
-    NSString *cn = NSStringFromClass([iv class]);
-    if ([cn containsString:@"Animated"] || [cn containsString:@"Gif"] || [cn containsString:@"GIF"]) return YES;
-    if ([iv respondsToSelector:NSSelectorFromString(@"animatedImage")]) {
-        @try { if ([iv valueForKey:@"animatedImage"]) return YES; } @catch (__unused NSException *e) {}
-    }
-    return NO;
+// ---------------- which GIF is the user looking at? ----------------
+// The share sheet only offers "Download GIF" when the post the sheet was opened from really shows a Reddit GIF.
+// 1) a video player in the post that plays "<id>.gif..." (Reddit's GIF-as-mp4)      -> that id
+// 2) a post we know from Reddit's own responses (matched by its title on screen)   -> its single GIF,
+//    or, for a carousel, the GIF of the page that is currently visible
+// Anything else (RedGifs, Reddit video, image, unknown) -> no GIF, no row.
+static __weak UIView *gLastPostTouchView;
+static CFAbsoluteTime gLastPostTouchAt;
+static NSMutableDictionary *gPostsByTitle;     // normalized title -> post node
+static NSMutableArray *gPostTitleOrder;
+
+static NSString *RHNormTitle(NSString *s) {
+    if (![s isKindOfClass:[NSString class]]) return @"";
+    NSMutableArray *keep = [NSMutableArray array];
+    for (NSString *p in [s componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]) if (p.length) [keep addObject:p];
+    return [[keep componentsJoinedByString:@" "] lowercaseString];
 }
 
-static NSString *RHCurrentGifId(void) {
-    // 1) a Reddit gif was the last thing played (feed / full-screen player)
-    if (gLastPlayedIsGif && gGifPlayerId.length && gLastPlayedAt && [[NSDate date] timeIntervalSinceDate:gLastPlayedAt] < 1800) {
-        return gGifPlayerId;
+static void RHHarvestPosts(id obj, int depth, int *budget) {
+    if (!obj || depth > 14 || *budget <= 0) return;
+    (*budget)--;
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = obj;
+        id pid = d[@"id"], title = d[@"title"];
+        if ([pid isKindOfClass:[NSString class]] && [pid hasPrefix:@"t3_"] && [title isKindOfClass:[NSString class]] && [title length] > 3) {
+            NSString *k = RHNormTitle(title);
+            @synchronized (RHLock()) {
+                if (!gPostsByTitle) { gPostsByTitle = [NSMutableDictionary dictionary]; gPostTitleOrder = [NSMutableArray array]; }
+                NSDictionary *old = gPostsByTitle[k];
+                if (!old) {
+                    [gPostTitleOrder addObject:k];
+                    if (gPostTitleOrder.count > 700) {
+                        for (NSUInteger i = 0; i < 150; i++) [gPostsByTitle removeObjectForKey:gPostTitleOrder[i]];
+                        [gPostTitleOrder removeObjectsInRange:NSMakeRange(0, 150)];
+                    }
+                }
+                if (!old || d.count >= old.count) gPostsByTitle[k] = d;
+            }
+        }
+        for (id v in d.allValues) {
+            if ([v isKindOfClass:[NSDictionary class]] || [v isKindOfClass:[NSArray class]]) RHHarvestPosts(v, depth + 1, budget);
+        }
+    } else if ([obj isKindOfClass:[NSArray class]]) {
+        for (id v in (NSArray *)obj) RHHarvestPosts(v, depth + 1, budget);
     }
-    // 2) post page: the gif is shown as an animated image -> use the gif that was requested last
-    UIWindow *win = nil;
-    for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
-        if (![sc isKindOfClass:[UIWindowScene class]]) continue;
-        for (UIWindow *w in ((UIWindowScene *)sc).windows) if (w.isKeyWindow) win = w;
+}
+
+static void RHHarvestResponse(NSData *data) {
+    if (!data.length) return;
+    @try {
+        id j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        int budget = 6000;
+        RHHarvestPosts(j, 0, &budget);
+    } @catch (__unused NSException *e) {}
+}
+
+static NSArray<NSString *> *RHGifIdsInObject(id obj) {
+    if (!obj || ![NSJSONSerialization isValidJSONObject:obj]) return @[];
+    NSData *nd = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+    NSString *s = nd ? [[NSString alloc] initWithData:nd encoding:NSUTF8StringEncoding] : nil;
+    if (!s) return @[];
+    static NSRegularExpression *re;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ re = [NSRegularExpression regularExpressionWithPattern:@"([A-Za-z0-9]{6,})\\.gif(?![A-Za-z0-9])" options:0 error:nil]; });
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSTextCheckingResult *m in [re matchesInString:s options:0 range:NSMakeRange(0, s.length)]) {
+        NSString *g = [[s substringWithRange:[m rangeAtIndex:1]] lowercaseString];
+        if (![out containsObject:g]) [out addObject:g];
     }
-    if (win) {
-        NSMutableArray *vs = [NSMutableArray array];
-        RHCollectViews(win, vs, 0);
-        for (UIView *v in vs) {
-            if (RHViewLooksAnimatedGif(v)) {
-                NSString *gid = RHRecentGifIdWithin(1800);
-                RHLog(@"menu: animated image %@ -> gif %@", NSStringFromClass([v class]), gid ?: @"(no recent request)");
-                if (gid) return gid;
+    return out;
+}
+
+static NSArray *RHFindGalleryItems(id obj, int depth) {
+    if (depth > 8) return nil;
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = obj;
+        id g = d[@"gallery"];
+        if ([g isKindOfClass:[NSDictionary class]] && [g[@"items"] isKindOfClass:[NSArray class]] && [g[@"items"] count] > 0) return g[@"items"];
+        if ([d[@"galleryItems"] isKindOfClass:[NSArray class]] && [d[@"galleryItems"] count] > 0) return d[@"galleryItems"];
+        for (id v in d.allValues) {
+            if ([v isKindOfClass:[NSDictionary class]] || [v isKindOfClass:[NSArray class]]) {
+                NSArray *r = RHFindGalleryItems(v, depth + 1);
+                if (r) return r;
+            }
+        }
+    } else if ([obj isKindOfClass:[NSArray class]]) {
+        for (id v in (NSArray *)obj) {
+            if ([v isKindOfClass:[NSDictionary class]] || [v isKindOfClass:[NSArray class]]) {
+                NSArray *r = RHFindGalleryItems(v, depth + 1);
+                if (r) return r;
             }
         }
     }
     return nil;
 }
 
-static void RHToast(NSString *msg) {
+// Finds the horizontal pager (carousel) inside `scope` and tells which page is showing.
+static BOOL RHFindPager(UIView *scope, UIView *exclude, NSInteger *pageOut, NSInteger *pagesOut) {
+    NSMutableArray *vs = [NSMutableArray array];
+    RHCollectViews(scope, vs, 0);
+    CGRect screen = (scope.window ?: RHKeyWindow()).bounds;
+    UIScrollView *best = nil; CGFloat bestArea = 0;
+    for (UIView *v in vs) {
+        if (![v isKindOfClass:[UIScrollView class]]) continue;
+        if (exclude && [v isDescendantOfView:exclude]) continue;
+        UIScrollView *sv = (UIScrollView *)v;
+        if (sv.hidden || sv.alpha < 0.05 || !sv.window) continue;
+        CGSize cs = sv.contentSize; CGRect b = sv.bounds;
+        if (b.size.width < screen.size.width * 0.4) continue;
+        if (cs.width < b.size.width * 1.5 || cs.height > b.size.height * 1.3 + 1) continue;
+        CGRect vis = CGRectIntersection([sv convertRect:b toView:nil], screen);
+        if (CGRectIsNull(vis)) continue;
+        CGFloat a = vis.size.width * vis.size.height;
+        if (a > bestArea) { bestArea = a; best = sv; }
+    }
+    if (!best) return NO;
+    if ([best isKindOfClass:[UICollectionView class]]) {
+        UICollectionView *cv = (UICollectionView *)best;
+        CGFloat midX = CGRectGetMidX(cv.bounds), bd = CGFLOAT_MAX;
+        NSIndexPath *ip = nil;
+        for (UICollectionViewCell *cell in cv.visibleCells) {
+            NSIndexPath *p = [cv indexPathForCell:cell];
+            CGFloat dd = fabs(cell.center.x - midX);
+            if (p && dd < bd) { bd = dd; ip = p; }
+        }
+        if (ip) { *pageOut = ip.item; *pagesOut = [cv numberOfItemsInSection:ip.section]; return YES; }
+    }
+    CGFloat w = best.bounds.size.width;
+    *pagesOut = (NSInteger)llround(best.contentSize.width / w);
+    *pageOut = (NSInteger)llround(best.contentOffset.x / w);
+    return *pagesOut >= 2;
+}
+
+static void RHCollectPlayerLayers(CALayer *l, NSMutableArray *out, int depth, int *budget) {
+    if (!l || depth > 40 || *budget <= 0) return;
+    (*budget)--;
+    if ([l isKindOfClass:[AVPlayerLayer class]]) [out addObject:l];
+    for (CALayer *s in l.sublayers) RHCollectPlayerLayers(s, out, depth + 1, budget);
+}
+
+static BOOL RHLayerInside(CALayer *l, CALayer *anc) {
+    for (CALayer *p = l; p; p = p.superlayer) if (p == anc) return YES;
+    return NO;
+}
+
+// Players that are on screen inside `scope`: distinct Reddit GIF ids, and how many other (non-GIF) players there are.
+static void RHScanPlayers(UIView *scope, UIView *exclude, BOOL onlyPlaying, NSMutableArray *gifIds, int *nonGif) {
+    UIWindow *win = RHKeyWindow();
+    NSMutableArray *layers = [NSMutableArray array];
+    int budget = 4000;
+    RHCollectPlayerLayers(scope.layer, layers, 0, &budget);
+    for (AVPlayerLayer *pl in layers) {
+        if (exclude && RHLayerInside(pl, exclude.layer)) continue;
+        AVAsset *a = pl.player.currentItem.asset;
+        if (![a isKindOfClass:[AVURLAsset class]]) continue;
+        if (pl.hidden || pl.opacity < 0.05) continue;
+        if (win && !CGRectIntersectsRect([pl convertRect:pl.bounds toLayer:win.layer], win.bounds)) continue;
+        if (onlyPlaying && pl.player.rate < 0.01) continue;
+        NSURL *u = ((AVURLAsset *)a).URL;
+        NSString *host = u.host.lowercaseString ?: @"";
+        NSString *g = nil;
+        if (![host containsString:@"redgifs"] && ![host isEqualToString:@"v.redd.it"]) g = RHGifIdFromString(u.absoluteString);
+        if (g) { if (![gifIds containsObject:g]) [gifIds addObject:g]; }
+        else (*nonGif)++;
+    }
+}
+
+// The post whose title is visible inside `scope` (exactly one, otherwise nil).
+static NSDictionary *RHMatchPost(UIView *scope, UIView *exclude, int *textsOut, int *matchesOut) {
+    NSMutableArray *vs = [NSMutableArray array];
+    RHCollectViews(scope, vs, 0);
+    UIWindow *win = RHKeyWindow();
+    NSMutableDictionary *found = [NSMutableDictionary dictionary];     // post id -> node
+    int texts = 0;
+    for (UIView *v in vs) {
+        if (v.hidden || v.alpha < 0.05 || !v.window) continue;
+        if (exclude && [v isDescendantOfView:exclude]) continue;
+        if (win && !CGRectIntersectsRect([v convertRect:v.bounds toView:nil], win.bounds)) continue;
+        NSString *t = RHTextOfView(v);
+        if (t.length < 8 || t.length > 400) continue;
+        texts++;
+        NSString *nt = RHNormTitle(t);
+        NSDictionary *node = nil;
+        @synchronized (RHLock()) {
+            node = gPostsByTitle[nt];
+            if (!node && nt.length >= 14 && ([nt hasSuffix:@"…"] || [nt hasSuffix:@"..."])) {
+                NSString *pre = [[nt stringByReplacingOccurrencesOfString:@"…" withString:@""] stringByReplacingOccurrencesOfString:@"..." withString:@""];
+                for (NSString *k in gPostTitleOrder.reverseObjectEnumerator) if ([k hasPrefix:pre]) { node = gPostsByTitle[k]; break; }
+            }
+        }
+        if (node && [node[@"id"] isKindOfClass:[NSString class]]) found[node[@"id"]] = node;
+    }
+    if (textsOut) *textsOut = texts;
+    if (matchesOut) *matchesOut = (int)found.count;
+    return found.count == 1 ? found.allValues.firstObject : nil;
+}
+
+static NSString *RHGifForNode(NSDictionary *node, UIView *scope, UIView *exclude, NSString **why) {
+    NSString *dom = [node[@"domain"] isKindOfClass:[NSString class]] ? [node[@"domain"] lowercaseString] : @"";
+    NSData *nd = [NSJSONSerialization isValidJSONObject:node] ? [NSJSONSerialization dataWithJSONObject:node options:0 error:nil] : nil;
+    NSString *ser = nd ? [[NSString alloc] initWithData:nd encoding:NSUTF8StringEncoding] : @"";
+    if ([dom containsString:@"redgifs"] || [ser containsString:@"redgifs.com"]) { *why = @"RedGifs post"; return nil; }
+    NSArray *items = RHFindGalleryItems(node, 0);
+    if (items.count >= 2) {
+        NSInteger page = 0, pages = 0;
+        if (!RHFindPager(scope, exclude, &page, &pages)) { *why = @"carousel, page not found"; return nil; }
+        if (pages < (NSInteger)items.count || page < 0 || page >= (NSInteger)items.count) {
+            *why = [NSString stringWithFormat:@"carousel page %ld/%ld doesn't fit %lu items", (long)page, (long)pages, (unsigned long)items.count];
+            return nil;
+        }
+        NSString *g = RHGifIdsInObject(items[page]).firstObject;
+        *why = g ? [NSString stringWithFormat:@"carousel page %ld/%lu", (long)page + 1, (unsigned long)items.count]
+                 : [NSString stringWithFormat:@"carousel page %ld is not a GIF", (long)page + 1];
+        return g;
+    }
+    NSArray *ids = RHGifIdsInObject(node);
+    if (ids.count == 1) { *why = @"post media"; return ids[0]; }
+    *why = ids.count ? @"several GIF ids, can't tell which" : @"post has no GIF";
+    return nil;
+}
+
+static NSString *RHResolveGif(UIView *exclude, NSString **whyOut) {
+    NSString *why = @"";
+    NSString *result = nil;
+    UIWindow *win = RHKeyWindow();
+    if (!win) { if (whyOut) *whyOut = @"no window"; return nil; }
+    UIView *scope = nil;
+    UIView *tv = gLastPostTouchView;
+    if (tv && tv.window && CFAbsoluteTimeGetCurrent() - gLastPostTouchAt < 90) scope = RHEnclosingCell(tv);
+    NSString *scopeName = scope ? @"post" : @"screen";
+    if (!scope) scope = win;
+
+    @try {
+        NSMutableArray *gifs = [NSMutableArray array];
+        int nonGif = 0;
+        RHScanPlayers(scope, exclude, NO, gifs, &nonGif);
+        if (!gifs.count && !nonGif && scope != win) { RHScanPlayers(win, exclude, YES, gifs, &nonGif); scopeName = @"screen"; }
+        BOOL wide = (scope == win) || [scopeName isEqualToString:@"screen"];     // not narrowed down to the tapped post
+        int players = (int)gifs.count + nonGif;
+        if (gifs.count == 1 && !(wide && nonGif > 0)) { result = gifs.firstObject; why = [NSString stringWithFormat:@"player in %@", scopeName]; }
+        else if (gifs.count > 1) { why = [NSString stringWithFormat:@"%lu different GIF players in %@, can't tell which", (unsigned long)gifs.count, scopeName]; }
+        else if (players) { why = [NSString stringWithFormat:@"%d non-GIF player(s) in %@", players, scopeName]; }
+        else {
+            int texts = 0, matches = 0;
+            NSDictionary *node = RHMatchPost(scope, exclude, &texts, &matches);
+            if (!node && scope != win) { node = RHMatchPost(win, exclude, &texts, &matches); scopeName = @"screen"; }
+            if (node) {
+                NSString *w2 = @"";
+                result = RHGifForNode(node, scope, exclude, &w2);
+                why = [NSString stringWithFormat:@"%@: %@", scopeName, w2];
+            } else {
+                NSUInteger known; @synchronized (RHLock()) { known = gPostsByTitle.count; }
+                why = [NSString stringWithFormat:@"%@: no known post (texts=%d matches=%d, %lu known posts)", scopeName, texts, matches, (unsigned long)known];
+            }
+        }
+    } @catch (NSException *e) {
+        why = [NSString stringWithFormat:@"exception %@", e.name];
+    }
+    if (whyOut) *whyOut = why;
+    return result;
+}
+
+void RHToast(NSString *msg) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *win = nil;
         for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
@@ -1366,9 +1773,13 @@ static void RHInsertGifRowFallback(UIView *root) {
     NSString *cn = NSStringFromClass([self class]);
     if (kLogScreens) RHLog(@"screen: %@", cn);
     if (kGifDownload && [cn containsString:@"OverflowSharingListModel"]) {
-        NSString *gid = RHCurrentGifId();
+        UIViewController *outer = self;
+        while (outer.parentViewController) outer = outer.parentViewController;
+        NSString *why = nil;
+        NSString *gid = RHResolveGif(outer.view, &why);
         gMenuGifId = gid;
-        RHLog(@"menu: share sheet opened, playing gif=%@", gid ?: @"none");
+        gMenuGifAt = gid ? CFAbsoluteTimeGetCurrent() : 0;
+        RHLog(@"menu: share sheet opened, gif=%@ (%@)", gid ?: @"none", why ?: @"");
         static int dumps = 0;
         if (dumps < 3) { dumps++; int c = 0; RHDumpViews(self.view, 0, &c); }
         if (gid) {
@@ -1382,6 +1793,7 @@ static void RHInsertGifRowFallback(UIView *root) {
             }
         }
     }
+    if (!kGifDownload && [cn containsString:@"OverflowSharingListModel"]) gMenuGifId = nil;
     if (![cn isEqualToString:@"ImagePopupViewController"] || !kAutoSkipNSFWPopup) return;
 
     __weak UIViewController *w = self;
@@ -1396,6 +1808,20 @@ static void RHInsertGifRowFallback(UIView *root) {
 %end
 
 %hook UIWindow
+- (void)sendEvent:(UIEvent *)event {
+    if (event.type == UIEventTypeTouches) {
+        for (UITouch *t in event.allTouches) {
+            if (t.phase != UITouchPhaseBegan || !t.view) continue;
+            UIResponder *r = t.view;
+            while (r && ![r isKindOfClass:[UIViewController class]]) r = r.nextResponder;
+            NSString *cn = r ? NSStringFromClass([r class]) : @"";
+            if ([cn containsString:@"Sheet"] || [cn containsString:@"Overflow"] || [cn containsString:@"PortraitNavigationController"] || [cn containsString:@"Alert"]) continue;
+            gLastPostTouchView = t.view;
+            gLastPostTouchAt = CFAbsoluteTimeGetCurrent();
+        }
+    }
+    %orig;
+}
 - (void)makeKeyAndVisible {
     %orig;
     if (kCopyText) RHInstallLongPress(self);
@@ -1444,7 +1870,11 @@ static void RHInsertGifRowFallback(UIView *root) {
     RHLogRequest(request);
     RHNoteMediaURL(request.URL);
     NSString *op = RHOpName(request);
-    if (completionHandler && RHInterestingOp(op)) {
+    RHNoteGqlRequest(request, op);
+    BOOL isGql = [request.URL.host.lowercaseString hasPrefix:@"gql"];
+    BOOL filterOp = isGql && RHFilterWantsOp(op);
+    BOOL harvestOp = isGql && RHIsHarvestOp(op);
+    if (completionHandler && (RHInterestingOp(op) || filterOp || harvestOp)) {
         BOOL recommended = [op isEqualToString:@"RecommendedMedia"];
         NSURLRequest *sent = request;
         BOOL rewritten = NO;
@@ -1458,6 +1888,7 @@ static void RHInsertGifRowFallback(UIView *root) {
             // Heavy work happens on our own queue so Reddit's other network replies are never held up.
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 RHIndexResponse(d);                 // start the RedGifs lookups before anything else
+                RHHarvestResponse(d);               // remember posts (title -> media) for the GIF button
                 NSData *base = d;
                 NSURLRequest *effective = use;
                 if (recommended && rewritten && !RHFeedLooksValid(d)) {
@@ -1465,7 +1896,9 @@ static void RHInsertGifRowFallback(UIView *root) {
                     NSData *d0 = RHSyncFetch(request);
                     if (d0.length) { base = d0; effective = request; }
                 }
-                NSData *outData = recommended ? RHFilterRecommended(effective, base) : base;
+                NSData *outData;
+                if (recommended) outData = RHFilterRecommended(effective, base);
+                else outData = filterOp ? RHFilterGraphQL(op, base) : base;
                 completionHandler(outData, r, e);
                 if (base != d) RHIndexResponse(base);
             });
@@ -1570,5 +2003,7 @@ static void RHInsertGifRowFallback(UIView *root) {
 }
 
 %ctor {
-    RHLog(@"RedditHelper 0.9.0 loaded");
+    RHRegisterDefaults();
+    RHLog(@"RedditHelper 1.0 loaded");
+    RHExtrasInit();
 }

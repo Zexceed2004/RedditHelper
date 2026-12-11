@@ -1,8 +1,8 @@
 Package: com.user.reddithelper
 Name: RedditHelper
-Version: 0.9.0
+Version: 1.0.0
 Architecture: iphoneos-arm64
-Description: Reddit helper: skip NSFW popup, same-subreddit player, RedGifs original video, per-comment copy text, no comment collapse, save Reddit GIFs as .gif
+Description: Reddit helper: skip NSFW popup, same-subreddit swipe (incl. NSFW), RedGifs originals, copy text, GIF download, hide tab bar on scroll, comment colors, OLED keyboard, cache cleaner, undo scroll, feed filter, location spoof - with an in-app Patches screen
 Maintainer: you
 Author: you
 Section: Tweaks
