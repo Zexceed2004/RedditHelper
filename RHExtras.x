@@ -99,6 +99,8 @@ static BOOL RHIsMainFeedScroll(UIScrollView *sv) {
     CGRect r = [sv convertRect:sv.bounds toView:w];
     CGSize S = w.bounds.size;
     if (r.size.width < S.width * 0.9 || r.size.height < S.height * 0.45) return NO;
+    CGRect vis = CGRectIntersection(r, w.bounds);
+    if (CGRectIsNull(vis) || vis.size.width * vis.size.height < r.size.width * r.size.height * 0.7) return NO;   // off-screen neighbour page
     if (sv.contentSize.width > sv.bounds.size.width * 1.2) return NO;                 // horizontal pagers
     if (sv.contentSize.height <= sv.bounds.size.height + 80) return NO;
     UIViewController *vc = RHOwnerVC(sv);
@@ -155,32 +157,29 @@ static UIScrollView *RHStatusBarTargetScroll(void) {
 %end
 
 // ---------------------------------------------------------------- shared scroll hook (tab bar + undo bookkeeping)
-static const void *kLastYKey = &kLastYKey;
-static CGFloat gScrollAccum;
+static CFAbsoluteTime gTabToggleAt;
 
 static void RHScrollMoved(UIScrollView *sv) {
     if (!gHideTabOn && !gUndoOn) return;
-    if (!(sv.isDragging || sv.isDecelerating)) return;
     CGFloat y = sv.contentOffset.y;
     CGFloat top = -sv.adjustedContentInset.top;
 
     if (gUndoArmed && sv == gUndoSV && sv.isDragging && y > top + 80) gUndoArmed = NO;
     if (!gHideTabOn) return;
-
-    NSNumber *last = objc_getAssociatedObject(sv, kLastYKey);
-    objc_setAssociatedObject(sv, kLastYKey, @(y), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (!last) return;
+    if (!sv.isDragging) return;                                   // only while a finger is moving the content
     if (!RHIsMainFeedScroll(sv)) return;
-    CGFloat dy = y - last.doubleValue;
-    if (fabs(dy) < 0.5 || fabs(dy) > 400) return;
-    CGFloat bottomEdge = sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.size.height;
-    if (y > bottomEdge - 4) return;                                                   // bouncing at the very bottom
 
-    if ((dy > 0) != (gScrollAccum > 0)) gScrollAccum = 0;
-    gScrollAccum += dy;
-    if (y <= top + 24) RHSetTabHidden(NO);
-    else if (gScrollAccum > 36 && y > top + 120) RHSetTabHidden(YES);
-    else if (gScrollAccum < -18) RHSetTabHidden(NO);
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    CGFloat bottomEdge = sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.size.height;
+    if (y > bottomEdge - 4) return;                               // rubber-banding at the very bottom
+
+    // The finger's own velocity decides the direction, so layout shifts (bars hiding, insets changing)
+    // can't be mistaken for scrolling.
+    CGFloat vy = [sv.panGestureRecognizer velocityInView:sv].y;   // finger up (content going down) = negative
+    if (y <= top + 24) { if (gTabHidden) RHSetTabHidden(NO); return; }
+    if (now - gTabToggleAt < 0.5) return;                         // let the animation finish, no flip-flopping
+    if (vy < -220 && y > top + 160 && !gTabHidden) { gTabToggleAt = now; RHSetTabHidden(YES); }
+    else if (vy > 220 && gTabHidden) { gTabToggleAt = now; RHSetTabHidden(NO); }
 }
 
 %hook UIScrollView
@@ -193,7 +192,7 @@ static void RHScrollMoved(UIScrollView *sv) {
 %hook UIViewController
 - (void)viewWillAppear:(BOOL)animated {
     %orig;
-    if (gTabHidden) RHSetTabHidden(NO);                                               // new screen: bring the tab bar back
+    if (gTabHidden && [self.parentViewController isKindOfClass:[UINavigationController class]]) RHSetTabHidden(NO);   // a screen was pushed/popped
 }
 %end
 

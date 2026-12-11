@@ -247,9 +247,18 @@ static BOOL RHNodeIsVideoish(NSDictionary *node) {
 }
 
 // ---------------- swipe list straight from the subreddit (NSFW communities) ----------------
+// Reddit's recommended feed leaves out most NSFW posts. We ask Reddit for the subreddit's own posts and load them
+// in the app's own post format. To keep the player from waiting, this starts the moment the app asks for the swipe
+// feed (in parallel with Reddit's own answer), loads details in parallel batches, and remembers everything.
 static NSURLRequest *gDetailsTemplate;     // the app's latest FeedPostDetailsByIds request (replayed for other post ids)
 static NSString *gAuthHeader;
 static NSString *gUserAgent;
+static NSMutableDictionary *gSubNames;     // t5 id -> subreddit name
+static NSMutableDictionary *gSubListing;   // t5 id -> @{t: NSDate, posts: [@{id, nsfw, vid}]}
+static NSMutableDictionary *gRestNodes;    // t3 id -> post node in the app's format
+static NSMutableArray *gRestNodeOrder;
+static NSMutableDictionary *gRestPending;  // t5 id -> dispatch_group_t (prefetch running)
+static NSMutableDictionary *gRestStarted;  // t5 id -> NSNumber(CFAbsoluteTime)
 
 static void RHNoteGqlRequest(NSURLRequest *req, NSString *op) {
     if (![req.URL.host.lowercaseString hasPrefix:@"gql"]) return;
@@ -288,6 +297,8 @@ static NSString *RHCleanSubName(id n) {
 }
 
 static NSString *RHSubredditNameForSeed(NSString *seed, NSString *currentPost) {
+    @synchronized (RHLock()) { NSString *n = gSubNames[seed]; if (n) return n; }
+    NSString *found = nil;
     NSMutableArray *nodes = [NSMutableArray array];
     @synchronized (RHLock()) {
         NSDictionary *cur = currentPost ? gNodeCache[currentPost] : nil;
@@ -302,52 +313,82 @@ static NSString *RHSubredditNameForSeed(NSString *seed, NSString *currentPost) {
     for (NSDictionary *node in nodes) {
         id sr = [node isKindOfClass:[NSDictionary class]] ? node[@"subreddit"] : nil;
         if (![sr isKindOfClass:[NSDictionary class]] || ![sr[@"id"] isEqual:seed]) continue;
-        NSString *name = RHCleanSubName(sr[@"name"]) ?: RHCleanSubName(sr[@"prefixedName"]) ?: RHCleanSubName(sr[@"displayName"]);
-        if (name) return name;
+        found = RHCleanSubName(sr[@"name"]) ?: RHCleanSubName(sr[@"prefixedName"]) ?: RHCleanSubName(sr[@"displayName"]);
+        if (found) break;
     }
-    NSData *d = RHRestGet([NSString stringWithFormat:@"/api/info?id=%@&raw_json=1", seed]);
-    id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-    id kids = [j isKindOfClass:[NSDictionary class]] ? j[@"data"][@"children"] : nil;
-    id first = [kids isKindOfClass:[NSArray class]] ? [kids firstObject] : nil;
-    return [first isKindOfClass:[NSDictionary class]] ? RHCleanSubName(first[@"data"][@"display_name"]) : nil;
+    if (!found) {
+        NSData *d = RHRestGet([NSString stringWithFormat:@"/api/info?id=%@&raw_json=1", seed]);
+        id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+        id kids = [j isKindOfClass:[NSDictionary class]] ? j[@"data"][@"children"] : nil;
+        id first = [kids isKindOfClass:[NSArray class]] ? [kids firstObject] : nil;
+        found = [first isKindOfClass:[NSDictionary class]] ? RHCleanSubName(first[@"data"][@"display_name"]) : nil;
+    }
+    if (found) @synchronized (RHLock()) { if (!gSubNames) gSubNames = [NSMutableDictionary dictionary]; gSubNames[seed] = found; }
+    return found;
 }
 
-static NSArray<NSString *> *RHRestSubredditPostIds(NSString *sub, int wantNsfw, BOOL wantVideo) {
-    NSData *d = RHRestGet([NSString stringWithFormat:@"/r/%@/hot?limit=100&raw_json=1&include_over_18=on", sub]);
+static NSArray<NSDictionary *> *RHParseListing(NSData *d, NSString *sub, NSString *sort) {
     id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
     id kids = [j isKindOfClass:[NSDictionary class]] ? j[@"data"][@"children"] : nil;
-    NSMutableArray *ids = [NSMutableArray array];
-    if (![kids isKindOfClass:[NSArray class]]) return ids;
+    if (![kids isKindOfClass:[NSArray class]]) {
+        NSString *head = d.length ? [[NSString alloc] initWithData:[d subdataWithRange:NSMakeRange(0, MIN((NSUInteger)140, d.length))] encoding:NSUTF8StringEncoding] : @"(no data)";
+        RHLog(@"swipe-rest: r/%@ %@ listing unusable: %@", sub, sort, head);
+        return @[];
+    }
+    NSMutableArray *posts = [NSMutableArray array];
     for (id c in kids) {
         NSDictionary *p = [c isKindOfClass:[NSDictionary class]] ? c[@"data"] : nil;
         if (![p isKindOfClass:[NSDictionary class]]) continue;
         NSString *name = p[@"name"];
-        if (![name isKindOfClass:[NSString class]] || ![name hasPrefix:@"t3_"]) continue;
-        if ([p[@"stickied"] boolValue]) continue;
-        BOOL nsfw = [p[@"over_18"] boolValue];
-        if (wantNsfw >= 0 && (nsfw ? 1 : 0) != wantNsfw) continue;
-        if (wantVideo) {
-            NSString *dom = [p[@"domain"] isKindOfClass:[NSString class]] ? [p[@"domain"] lowercaseString] : @"";
-            NSString *hint = [p[@"post_hint"] isKindOfClass:[NSString class]] ? p[@"post_hint"] : @"";
-            BOOL vid = [p[@"is_video"] boolValue] || [hint containsString:@"video"] || [dom containsString:@"redgifs"] || [dom isEqualToString:@"v.redd.it"];
-            if (!vid) continue;
-        }
-        [ids addObject:name];
+        if (![name isKindOfClass:[NSString class]] || ![name hasPrefix:@"t3_"] || [p[@"stickied"] boolValue]) continue;
+        NSString *dom = [p[@"domain"] isKindOfClass:[NSString class]] ? [p[@"domain"] lowercaseString] : @"";
+        NSString *hint = [p[@"post_hint"] isKindOfClass:[NSString class]] ? p[@"post_hint"] : @"";
+        BOOL vid = [p[@"is_video"] boolValue] || [hint containsString:@"video"] || [dom containsString:@"redgifs"] || [dom isEqualToString:@"v.redd.it"];
+        [posts addObject:@{@"id": name, @"nsfw": @([p[@"over_18"] boolValue]), @"vid": @(vid)}];
+    }
+    return posts;
+}
+
+static NSArray<NSDictionary *> *RHRestListing(NSString *seed, NSString *sub) {
+    @synchronized (RHLock()) {
+        NSDictionary *c = gSubListing[seed];
+        if (c && [[NSDate date] timeIntervalSinceDate:c[@"t"]] < 900) return c[@"posts"];
+    }
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    NSArray *posts = RHParseListing(RHRestGet([NSString stringWithFormat:@"/r/%@/hot?limit=75&raw_json=1&include_over_18=on", sub]), sub, @"hot");
+    if (!posts.count) posts = RHParseListing(RHRestGet([NSString stringWithFormat:@"/r/%@/new?limit=75&raw_json=1&include_over_18=on", sub]), sub, @"new");
+    RHLog(@"swipe-rest: r/%@ listing %lu posts (%.2fs)", sub, (unsigned long)posts.count, CFAbsoluteTimeGetCurrent() - t0);
+    if (posts.count) @synchronized (RHLock()) {
+        if (!gSubListing) gSubListing = [NSMutableDictionary dictionary];
+        gSubListing[seed] = @{@"t": [NSDate date], @"posts": posts};
+    }
+    return posts;
+}
+
+static NSArray<NSString *> *RHPickIds(NSArray<NSDictionary *> *posts, int nsfw, BOOL video, NSSet *skip, NSUInteger limit) {
+    NSMutableArray *ids = [NSMutableArray array];
+    for (NSDictionary *p in posts) {
+        NSString *pid = p[@"id"];
+        if ([skip containsObject:pid]) continue;
+        if (nsfw >= 0 && ([p[@"nsfw"] boolValue] ? 1 : 0) != nsfw) continue;
+        if (video && ![p[@"vid"] boolValue]) continue;
+        [ids addObject:pid];
+        if (ids.count >= limit) break;
     }
     return ids;
 }
 
-// Loads full post nodes (the app's own format) for the ids by replaying the app's FeedPostDetailsByIds request.
-static NSArray<NSDictionary *> *RHFetchPostNodes(NSArray<NSString *> *ids) {
+// Loads post nodes (the app's own format) for the ids, in parallel batches, by replaying the app's
+// FeedPostDetailsByIds request with other ids. Results go into gRestNodes.
+static void RHFetchPostNodes(NSArray<NSString *> *ids) {
     NSURLRequest *tpl = nil;
     @synchronized (RHLock()) { tpl = gDetailsTemplate; }
-    NSMutableArray *nodes = [NSMutableArray array];
-    if (!tpl.HTTPBody.length || !ids.count) return nodes;
-    for (NSUInteger i = 0; i < ids.count && i < 60; i += 30) {
-        NSArray *chunk = [ids subarrayWithRange:NSMakeRange(i, MIN((NSUInteger)30, ids.count - i))];
+    if (!tpl.HTTPBody.length || !ids.count) return;
+    dispatch_group_t g = dispatch_group_create();
+    for (NSUInteger i = 0; i < ids.count && i < 48; i += 12) {
+        NSArray *chunk = [ids subarrayWithRange:NSMakeRange(i, MIN((NSUInteger)12, ids.count - i))];
         id j = [NSJSONSerialization JSONObjectWithData:tpl.HTTPBody options:NSJSONReadingMutableContainers error:nil];
-        if (![j isKindOfClass:[NSMutableDictionary class]]) break;
-        NSMutableDictionary *vars = j[@"variables"];
+        NSMutableDictionary *vars = [j isKindOfClass:[NSMutableDictionary class]] ? j[@"variables"] : nil;
         if (![vars isKindOfClass:[NSMutableDictionary class]]) break;
         BOOL replaced = NO;
         for (NSString *k in [vars allKeys]) {
@@ -363,34 +404,106 @@ static NSArray<NSDictionary *> *RHFetchPostNodes(NSArray<NSString *> *ids) {
         m.timeoutInterval = 6;
         m.HTTPBody = body;
         [m setValue:nil forHTTPHeaderField:@"Content-Length"];
-        NSData *d = RHSyncFetch(m);
-        id root = d ? [NSJSONSerialization JSONObjectWithData:d options:NSJSONReadingMutableContainers error:nil] : nil;
-        id posts = [root isKindOfClass:[NSDictionary class]] ? root[@"data"][@"postsInfoByIds"] : nil;
-        if ([posts isKindOfClass:[NSArray class]]) for (id p in posts) if ([p isKindOfClass:[NSDictionary class]]) [nodes addObject:p];
+        dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSData *d = RHSyncFetch(m);
+            id root = d ? [NSJSONSerialization JSONObjectWithData:d options:NSJSONReadingMutableContainers error:nil] : nil;
+            id posts = [root isKindOfClass:[NSDictionary class]] ? root[@"data"][@"postsInfoByIds"] : nil;
+            if (![posts isKindOfClass:[NSArray class]]) return;
+            @synchronized (RHLock()) {
+                if (!gRestNodes) { gRestNodes = [NSMutableDictionary dictionary]; gRestNodeOrder = [NSMutableArray array]; }
+                for (id p in posts) {
+                    NSString *pid = [p isKindOfClass:[NSDictionary class]] ? p[@"id"] : nil;
+                    if (![pid isKindOfClass:[NSString class]]) continue;
+                    if (!gRestNodes[pid]) [gRestNodeOrder addObject:pid];
+                    gRestNodes[pid] = p;
+                }
+                while (gRestNodeOrder.count > 400) { [gRestNodes removeObjectForKey:gRestNodeOrder.firstObject]; [gRestNodeOrder removeObjectAtIndex:0]; }
+            }
+        });
     }
-    return nodes;
+    dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7 * NSEC_PER_SEC)));
+}
+
+// Makes sure about `want` matching posts of the subreddit are loaded (listing + post details).
+static void RHRestPrepare(NSString *seed, NSString *currentPost, int nsfw, BOOL video, NSUInteger want) {
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    NSString *sub = RHSubredditNameForSeed(seed, currentPost);
+    if (!sub.length) { RHLog(@"swipe-rest: no subreddit name for %@", seed); return; }
+    NSArray *posts = RHRestListing(seed, sub);
+    NSMutableSet *have = [NSMutableSet set];
+    @synchronized (RHLock()) { [have addObjectsFromArray:gRestNodes.allKeys]; }
+    if (currentPost) [have addObject:currentPost];
+    NSArray *all = RHPickIds(posts, nsfw, video, [NSSet set], want);
+    NSMutableArray *missing = [NSMutableArray array];
+    for (NSString *pid in all) if (![have containsObject:pid]) [missing addObject:pid];
+    CFAbsoluteTime t1 = CFAbsoluteTimeGetCurrent();
+    if (missing.count) RHFetchPostNodes(missing);
+    RHLog(@"swipe-rest: r/%@ prepared %lu posts (%lu fetched) listing %.2fs details %.2fs", sub, (unsigned long)all.count,
+          (unsigned long)missing.count, t1 - t0, CFAbsoluteTimeGetCurrent() - t1);
+}
+
+// Called as soon as the app asks for the swipe feed, so the work overlaps with Reddit's own answer.
+static void RHRestPrefetchForRequest(NSURLRequest *req) {
+    id rj = req.HTTPBody.length ? [NSJSONSerialization JSONObjectWithData:req.HTTPBody options:0 error:nil] : nil;
+    id ctx = [rj isKindOfClass:[NSDictionary class]] ? rj[@"variables"][@"mediaFeedContext"] : nil;
+    if (![ctx isKindOfClass:[NSDictionary class]]) return;
+    NSArray *seeds = ctx[@"seedSubredditIds"];
+    NSString *currentPost = ctx[@"postId"];
+    if (![seeds isKindOfClass:[NSArray class]] || seeds.count != 1) return;
+    NSString *seed = seeds[0];
+    NSString *pt = ctx[@"postType"];
+    BOOL video = [pt isKindOfClass:[NSString class]] && [pt isEqualToString:@"VIDEO"];
+    int nsfw = -1;
+    @synchronized (RHLock()) {
+        NSDictionary *ce = currentPost ? gNodeCache[currentPost] : nil;
+        if (ce) nsfw = [ce[@"n"][@"isNsfw"] boolValue] ? 1 : 0;
+        if (!gRestPending) { gRestPending = [NSMutableDictionary dictionary]; gRestStarted = [NSMutableDictionary dictionary]; }
+        if (gRestPending[seed]) return;                                     // already running
+    }
+    dispatch_group_t g = dispatch_group_create();
+    @synchronized (RHLock()) { gRestPending[seed] = g; gRestStarted[seed] = @(CFAbsoluteTimeGetCurrent()); }
+    dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @try { RHRestPrepare(seed, currentPost, nsfw, video, 24); } @catch (__unused NSException *e) {}
+    });
+    dispatch_group_notify(g, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @synchronized (RHLock()) { [gRestPending removeObjectForKey:seed]; }
+    });
 }
 
 // Appends edges for posts of the subreddit `seed` (same NSFW-ness as the current post) to `out`.
 static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used, NSString *seed, NSString *currentPost,
                                          int curNsfw, BOOL wantVideo, NSDictionary *refEdge, NSDictionary *refNode) {
-    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-    NSString *sub = RHSubredditNameForSeed(seed, currentPost);
-    if (!sub.length) { RHLog(@"swipe-rest: no subreddit name for %@", seed); return 0; }
-    if (CFAbsoluteTimeGetCurrent() - t0 > 5.5) { RHLog(@"swipe-rest: too slow, giving up"); return 0; }
-    NSMutableArray *ids = [NSMutableArray array];
-    for (NSString *pid in RHRestSubredditPostIds(sub, curNsfw, wantVideo)) {
-        if ([used containsObject:pid] || [pid isEqualToString:currentPost]) continue;
-        [ids addObject:pid];
-        if (ids.count >= 45) break;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    dispatch_group_t g = nil; CFAbsoluteTime started = now;
+    @synchronized (RHLock()) { g = gRestPending[seed]; if (gRestStarted[seed]) started = [gRestStarted[seed] doubleValue]; }
+    if (g) {                                                    // the prefetch is already running: wait for it (up to ~4.5s after the request)
+        double left = MAX(0.3, started + 4.5 - now);
+        dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(left * NSEC_PER_SEC)));
     }
-    if (CFAbsoluteTimeGetCurrent() - t0 > 7.5) { RHLog(@"swipe-rest: too slow, giving up"); return 0; }
-    NSArray *nodes = RHFetchPostNodes(ids);
+    NSString *sub = nil; NSArray *posts = nil;
+    @synchronized (RHLock()) { sub = gSubNames[seed]; posts = gSubListing[seed][@"posts"]; }
+    NSMutableSet *skip = [used mutableCopy];
+    if (currentPost) [skip addObject:currentPost];
+    NSMutableArray *ids = [NSMutableArray array];
+    for (NSString *pid in RHPickIds(posts, curNsfw, wantVideo, skip, 60)) {
+        BOOL have; @synchronized (RHLock()) { have = gRestNodes[pid] != nil; }
+        if (have) [ids addObject:pid];
+    }
+    if (ids.count < 6 && CFAbsoluteTimeGetCurrent() - started < 5.0) {     // prefetch guessed wrong (or never ran): load exactly what is needed
+        RHRestPrepare(seed, currentPost, curNsfw, wantVideo, 24);
+        @synchronized (RHLock()) { sub = gSubNames[seed]; posts = gSubListing[seed][@"posts"]; }
+        [ids removeAllObjects];
+        for (NSString *pid in RHPickIds(posts, curNsfw, wantVideo, skip, 60)) {
+            BOOL have; @synchronized (RHLock()) { have = gRestNodes[pid] != nil; }
+            if (have) [ids addObject:pid];
+        }
+    }
     NSSet *refKeys = [NSSet setWithArray:[refNode allKeys]];
     NSUInteger added = 0;
-    for (NSDictionary *node in nodes) {
-        NSString *nid = node[@"id"];
-        if (![nid isKindOfClass:[NSString class]] || [used containsObject:nid]) continue;
+    for (NSString *pid in ids) {
+        NSDictionary *node = nil;
+        @synchronized (RHLock()) { node = gRestNodes[pid]; }
+        if (!node || [used containsObject:pid]) continue;
         NSMutableSet *missing = [refKeys mutableCopy];
         [missing minusSet:[NSSet setWithArray:[node allKeys]]];
         if (missing.count > 8) continue;
@@ -399,12 +512,16 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
         NSMutableDictionary *edge = [refEdge mutableCopy];
         edge[@"node"] = ad;
         [out addObject:edge];
-        [used addObject:nid];
+        [used addObject:pid];
         RHCacheNode(node, YES);
         added++;
     }
-    RHLog(@"swipe-rest: r/%@ nsfw=%d video=%d ids=%lu nodes=%lu added=%lu (%.2fs)", sub, curNsfw, wantVideo,
-          (unsigned long)ids.count, (unsigned long)nodes.count, (unsigned long)added, CFAbsoluteTimeGetCurrent() - t0);
+    RHLog(@"swipe-rest: r/%@ nsfw=%d video=%d -> %lu posts, ready %.2fs after the request", sub ?: @"?", curNsfw, wantVideo,
+          (unsigned long)added, CFAbsoluteTimeGetCurrent() - started);
+    // warm the cache for next time (more posts of this subreddit)
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @try { RHRestPrepare(seed, currentPost, curNsfw, wantVideo, 48); } @catch (__unused NSException *e) {}
+    });
     return added;
 }
 
@@ -1427,28 +1544,11 @@ static NSArray *RHFindGalleryItems(id obj, int depth) {
     return nil;
 }
 
-// Finds the horizontal pager (carousel) inside `scope` and tells which page is showing.
-static BOOL RHFindPager(UIView *scope, UIView *exclude, NSInteger *pageOut, NSInteger *pagesOut) {
-    NSMutableArray *vs = [NSMutableArray array];
-    RHCollectViews(scope, vs, 0);
-    CGRect screen = (scope.window ?: RHKeyWindow()).bounds;
-    UIScrollView *best = nil; CGFloat bestArea = 0;
-    for (UIView *v in vs) {
-        if (![v isKindOfClass:[UIScrollView class]]) continue;
-        if (exclude && [v isDescendantOfView:exclude]) continue;
-        UIScrollView *sv = (UIScrollView *)v;
-        if (sv.hidden || sv.alpha < 0.05 || !sv.window) continue;
-        CGSize cs = sv.contentSize; CGRect b = sv.bounds;
-        if (b.size.width < screen.size.width * 0.4) continue;
-        if (cs.width < b.size.width * 1.5 || cs.height > b.size.height * 1.3 + 1) continue;
-        CGRect vis = CGRectIntersection([sv convertRect:b toView:nil], screen);
-        if (CGRectIsNull(vis)) continue;
-        CGFloat a = vis.size.width * vis.size.height;
-        if (a > bestArea) { bestArea = a; best = sv; }
-    }
-    if (!best) return NO;
-    if ([best isKindOfClass:[UICollectionView class]]) {
-        UICollectionView *cv = (UICollectionView *)best;
+// Finds the horizontal pager (carousel) inside `scope` and tells which page is showing. When several pagers
+// exist (e.g. a thumbnail strip), the one whose page count matches `wantPages` wins.
+static BOOL RHPagerState(UIScrollView *sv, NSInteger *pageOut, NSInteger *pagesOut) {
+    if ([sv isKindOfClass:[UICollectionView class]]) {
+        UICollectionView *cv = (UICollectionView *)sv;
         CGFloat midX = CGRectGetMidX(cv.bounds), bd = CGFLOAT_MAX;
         NSIndexPath *ip = nil;
         for (UICollectionViewCell *cell in cv.visibleCells) {
@@ -1458,10 +1558,39 @@ static BOOL RHFindPager(UIView *scope, UIView *exclude, NSInteger *pageOut, NSIn
         }
         if (ip) { *pageOut = ip.item; *pagesOut = [cv numberOfItemsInSection:ip.section]; return YES; }
     }
-    CGFloat w = best.bounds.size.width;
-    *pagesOut = (NSInteger)llround(best.contentSize.width / w);
-    *pageOut = (NSInteger)llround(best.contentOffset.x / w);
+    CGFloat w = sv.bounds.size.width;
+    if (w < 1) return NO;
+    *pagesOut = (NSInteger)llround(sv.contentSize.width / w);
+    *pageOut = (NSInteger)llround(sv.contentOffset.x / w);
     return *pagesOut >= 2;
+}
+
+static BOOL RHFindPager(UIView *scope, UIView *exclude, NSInteger wantPages, NSInteger *pageOut, NSInteger *pagesOut) {
+    NSMutableArray *vs = [NSMutableArray array];
+    RHCollectViews(scope, vs, 0);
+    CGRect screen = (scope.window ?: RHKeyWindow()).bounds;
+    NSMutableArray<NSDictionary *> *cands = [NSMutableArray array];
+    for (UIView *v in vs) {
+        if (![v isKindOfClass:[UIScrollView class]]) continue;
+        if (exclude && [v isDescendantOfView:exclude]) continue;
+        UIScrollView *sv = (UIScrollView *)v;
+        if (sv.hidden || sv.alpha < 0.05 || !sv.window) continue;
+        CGSize cs = sv.contentSize; CGRect b = sv.bounds;
+        if (b.size.width < screen.size.width * 0.3) continue;
+        if (cs.width < b.size.width * 1.5 || cs.height > b.size.height * 1.3 + 1) continue;
+        CGRect vis = CGRectIntersection([sv convertRect:b toView:nil], screen);
+        if (CGRectIsNull(vis)) continue;
+        [cands addObject:@{@"sv": sv, @"a": @(vis.size.width * vis.size.height)}];
+    }
+    [cands sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) { return [y[@"a"] compare:x[@"a"]]; }];
+    BOOL haveFirst = NO;
+    for (NSDictionary *c in cands) {
+        NSInteger page = 0, pages = 0;
+        if (!RHPagerState(c[@"sv"], &page, &pages)) continue;
+        if (!haveFirst) { *pageOut = page; *pagesOut = pages; haveFirst = YES; }
+        if (wantPages > 0 && pages >= wantPages && pages <= wantPages + 1) { *pageOut = page; *pagesOut = pages; return YES; }
+    }
+    return haveFirst;
 }
 
 static void RHCollectPlayerLayers(CALayer *l, NSMutableArray *out, int depth, int *budget) {
@@ -1536,7 +1665,7 @@ static NSString *RHGifForNode(NSDictionary *node, UIView *scope, UIView *exclude
     NSArray *items = RHFindGalleryItems(node, 0);
     if (items.count >= 2) {
         NSInteger page = 0, pages = 0;
-        if (!RHFindPager(scope, exclude, &page, &pages)) { *why = @"carousel, page not found"; return nil; }
+        if (!RHFindPager(scope, exclude, (NSInteger)items.count, &page, &pages)) { *why = @"carousel, page not found"; return nil; }
         if (pages < (NSInteger)items.count || page < 0 || page >= (NSInteger)items.count) {
             *why = [NSString stringWithFormat:@"carousel page %ld/%ld doesn't fit %lu items", (long)page, (long)pages, (unsigned long)items.count];
             return nil;
@@ -1871,6 +2000,7 @@ static void RHInsertGifRowFallback(UIView *root) {
     RHNoteMediaURL(request.URL);
     NSString *op = RHOpName(request);
     RHNoteGqlRequest(request, op);
+    if ([op isEqualToString:@"RecommendedMedia"] && kSameSubredditOnly && kSameSubNSFWFetch) RHRestPrefetchForRequest(request);
     BOOL isGql = [request.URL.host.lowercaseString hasPrefix:@"gql"];
     BOOL filterOp = isGql && RHFilterWantsOp(op);
     BOOL harvestOp = isGql && RHIsHarvestOp(op);
