@@ -1,42 +1,56 @@
-{
-  "name": "Build RedditHelper",
-  "on": {
-    "workflow_dispatch": {},
-    "push": {
-      "branches": [
-        "main",
-        "master"
-      ]
-    }
-  },
-  "jobs": {
-    "build": {
-      "runs-on": "macos-15-intel",
-      "steps": [
-        {
-          "uses": "actions/checkout@v4"
-        },
-        {
-          "name": "Install build tools",
-          "run": "brew install ldid make dpkg xz"
-        },
-        {
-          "name": "Install Theos",
-          "run": "git clone --recursive https://github.com/theos/theos.git \"$HOME/theos\" && echo \"THEOS=$HOME/theos\" >> \"$GITHUB_ENV\""
-        },
-        {
-          "name": "Build dylib and deb",
-          "run": "set -e\nd=.; [ -f Makefile ] || d=\"$(dirname \"$(find . -maxdepth 2 -name Makefile -not -path './.git/*' | head -1)\")\"\necho \"Building in $d\"\ncd \"$d\"\ngmake package FINALPACKAGE=1 THEOS=\"$HOME/theos\"\nmkdir -p \"$GITHUB_WORKSPACE/out\"\ncp packages/*.deb \"$GITHUB_WORKSPACE/out/\" || true\ndylib=\"$(find .theos/obj -name RedditHelper.dylib | head -1)\"\necho \"dylib: $dylib\"\ncp \"$dylib\" \"$GITHUB_WORKSPACE/out/RedditHelper.dylib\"\ncd \"$GITHUB_WORKSPACE/out\"\necho \"--- before\"; otool -L RedditHelper.dylib\nfor old in $(otool -L RedditHelper.dylib | tail -n +2 | awk '{print $1}' | grep -iE 'substrate|substitute|ellekit' || true); do\n  install_name_tool -change \"$old\" \"@rpath/CydiaSubstrate.framework/CydiaSubstrate\" RedditHelper.dylib\ndone\ninstall_name_tool -id \"@rpath/RedditHelper.dylib\" RedditHelper.dylib\ninstall_name_tool -add_rpath \"@executable_path/Frameworks\" RedditHelper.dylib || true\nldid -S RedditHelper.dylib\necho \"--- after\"; otool -L RedditHelper.dylib\nls -la"
-        },
-        {
-          "name": "Upload",
-          "uses": "actions/upload-artifact@v4",
-          "with": {
-            "name": "RedditHelper",
-            "path": "out/*"
-          }
-        }
-      ]
-    }
-  }
-}
+name: Build RedditHelper
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    # Apple Silicon runner: Homebrew still ships prebuilt bottles here.
+    # (macos-15-intel has no bottles, so brew compiled openssl/automake/etc. from source and ran ~20 min.)
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install ldid make dpkg
+
+      - name: Install Theos
+        run: |
+          git clone --recursive --depth 1 --shallow-submodules https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Build dylib and deb
+        run: |
+          set -e
+          d=.; [ -f Makefile ] || d="$(dirname "$(find . -maxdepth 2 -name Makefile -not -path './.git/*' | head -1)")"
+          echo "Building in $d"
+          cd "$d"
+          gmake package FINALPACKAGE=1 THEOS="$HOME/theos"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp packages/*.deb "$GITHUB_WORKSPACE/out/" || true
+          dylib="$(find .theos/obj -name RedditHelper.dylib | head -1)"
+          echo "dylib: $dylib"
+          cp "$dylib" "$GITHUB_WORKSPACE/out/RedditHelper.dylib"
+          cd "$GITHUB_WORKSPACE/out"
+          echo "--- before"; otool -L RedditHelper.dylib
+          for old in $(otool -L RedditHelper.dylib | tail -n +2 | awk '{print $1}' | grep -iE 'substrate|substitute|ellekit' || true); do
+            install_name_tool -change "$old" "@rpath/CydiaSubstrate.framework/CydiaSubstrate" RedditHelper.dylib
+          done
+          install_name_tool -id "@rpath/RedditHelper.dylib" RedditHelper.dylib
+          install_name_tool -add_rpath "@executable_path/Frameworks" RedditHelper.dylib || true
+          ldid -S RedditHelper.dylib
+          echo "--- after"; otool -L RedditHelper.dylib
+          ls -la
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: RedditHelper
+          path: out/*
