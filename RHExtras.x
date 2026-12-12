@@ -49,9 +49,14 @@ static void RHRefreshHotPrefs(void) {
 }
 
 // ---------------------------------------------------------------- 1. hide the bottom tab bar while scrolling
+// A pan recogniser on the window follows the finger (so it works whatever the feed is built from), and the bar is
+// hidden by sliding and/or fading it. Anything that tries to undo that while hidden is ignored and logged.
 static __weak UIView *gTabBar;
 static BOOL gTabHidden;
 static BOOL gTabLogged;
+static BOOL gTabInternal;
+static CFAbsoluteTime gTabToggleAt;
+static int gTabExternalLogs;
 
 UIView *RHFindTabBarView(void) {
     UIWindow *w = RHKeyWindow();
@@ -67,9 +72,9 @@ UIView *RHFindTabBarView(void) {
     for (UIView *v in vs) {
         if (v.hidden) continue;
         CGRect r = [v convertRect:v.bounds toView:w];
-        if (CGRectGetMaxY(r) < H - 2 || r.size.height < 40 || r.size.height > 150 || r.size.width < W * 0.85) continue;
+        if (CGRectGetMinY(r) < H * 0.6 || CGRectGetMaxY(r) < H - 2 || CGRectGetMaxY(r) > H + 2 || r.size.height < 40 || r.size.height > 150 || r.size.width < W * 0.85) continue;
         NSString *cn = NSStringFromClass([v class]);
-        [bottomViews addObject:[NSString stringWithFormat:@"%@ %@ subs=%lu", cn, NSStringFromCGRect(r), (unsigned long)v.subviews.count]];
+        if (bottomViews.count < 8) [bottomViews addObject:[NSString stringWithFormat:@"%@ %@ subs=%lu", cn, NSStringFromCGRect(r), (unsigned long)v.subviews.count]];
         BOOL named = [v isKindOfClass:[UITabBar class]] || [cn containsString:@"TabBar"];
         if (named && !best && ![cn containsString:@"Item"] && ![cn containsString:@"Button"] && ![cn containsString:@"Controller"]) best = v;
     }
@@ -81,17 +86,67 @@ UIView *RHFindTabBarView(void) {
     return best;
 }
 
-static void RHSetTabHidden(BOOL hide) {
+static NSString *RHTabMode(void) { NSString *m = RHPrefString(RHK_TAB_MODE); return m.length ? m : @"slide"; }
+static BOOL RHTabSlides(void) { return ![RHTabMode() isEqualToString:@"fade"]; }
+static BOOL RHTabFades(void) { return ![RHTabMode() isEqualToString:@"slide"]; }
+
+static void RHApplyTab(UIView *tb, BOOL hidden) {
+    gTabInternal = YES;
+    if (RHTabSlides()) tb.transform = hidden ? CGAffineTransformMakeTranslation(0, tb.bounds.size.height + 60) : CGAffineTransformIdentity;
+    if (RHTabFades()) tb.alpha = hidden ? 0.0 : 1.0;
+    tb.userInteractionEnabled = !hidden;
+    gTabInternal = NO;
+}
+
+static void RHSetTabHidden(BOOL hide, NSString *why) {
     if (hide == gTabHidden) return;
     UIView *tb = RHFindTabBarView();
     if (!tb) return;
     gTabHidden = hide;
-    CGFloat dy = tb.bounds.size.height + 60;
+    gTabToggleAt = CFAbsoluteTimeGetCurrent();
+    gTabExternalLogs = MIN(gTabExternalLogs, 8);            // fresh budget of "someone else touched the bar" logs
+    RHLog(@"tabbar: %@ (%@) frame=%@ alpha=%.2f", hide ? @"HIDE" : @"SHOW", why, NSStringFromCGRect(tb.frame), tb.alpha);
     [UIView animateWithDuration:0.22 delay:0
                         options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseInOut
-                     animations:^{ tb.transform = hide ? CGAffineTransformMakeTranslation(0, dy) : CGAffineTransformIdentity; }
+                     animations:^{ RHApplyTab(tb, hide); }
                      completion:nil];
 }
+
+static void RHLogExternalTabChange(NSString *what) {
+    if (gTabExternalLogs >= 14) return;
+    gTabExternalLogs++;
+    NSArray *st = [NSThread callStackSymbols];
+    NSMutableArray *top = [NSMutableArray array];
+    for (NSUInteger i = 2; i < MIN(st.count, (NSUInteger)7); i++) [top addObject:[st[i] length] > 90 ? [st[i] substringFromIndex:[st[i] length] - 90] : st[i]];
+    RHLog(@"tabbar: %@ changed by the app while %@: %@", what, gTabHidden ? @"hidden" : @"shown", [top componentsJoinedByString:@" <- "]);
+}
+
+%hook UITabBar
+- (void)setTransform:(CGAffineTransform)t {
+    if (!gTabInternal && gTabHidden && RHTabSlides()) { RHLogExternalTabChange(@"transform (ignored)"); return; }
+    %orig;
+}
+- (void)setAlpha:(CGFloat)a {
+    if (!gTabInternal && gTabHidden && RHTabFades() && a > 0.01) { RHLogExternalTabChange(@"alpha (ignored)"); return; }
+    %orig;
+}
+- (void)setFrame:(CGRect)f {
+    if (!gTabInternal && gTabToggleAt && CFAbsoluteTimeGetCurrent() - gTabToggleAt < 2.0) RHLogExternalTabChange([NSString stringWithFormat:@"frame -> %@", NSStringFromCGRect(f)]);
+    %orig;
+}
+- (void)setHidden:(BOOL)h {
+    if (!gTabInternal && gTabToggleAt && CFAbsoluteTimeGetCurrent() - gTabToggleAt < 2.0) RHLogExternalTabChange([NSString stringWithFormat:@"hidden -> %d", h]);
+    %orig;
+}
+- (void)layoutSubviews {
+    %orig;
+    if (gTabHidden && !gTabInternal) {                       // layout may have reset our offset: put it back
+        BOOL off = RHTabSlides() && CGAffineTransformIsIdentity(self.transform);
+        BOOL vis = RHTabFades() && self.alpha > 0.01;
+        if (off || vis) RHApplyTab(self, YES);
+    }
+}
+%end
 
 static BOOL RHIsMainFeedScroll(UIScrollView *sv) {
     UIWindow *w = sv.window;
@@ -157,29 +212,13 @@ static UIScrollView *RHStatusBarTargetScroll(void) {
 %end
 
 // ---------------------------------------------------------------- shared scroll hook (tab bar + undo bookkeeping)
-static CFAbsoluteTime gTabToggleAt;
-
 static void RHScrollMoved(UIScrollView *sv) {
     if (!gHideTabOn && !gUndoOn) return;
     CGFloat y = sv.contentOffset.y;
     CGFloat top = -sv.adjustedContentInset.top;
-
     if (gUndoArmed && sv == gUndoSV && sv.isDragging && y > top + 80) gUndoArmed = NO;
-    if (!gHideTabOn) return;
-    if (!sv.isDragging) return;                                   // only while a finger is moving the content
-    if (!RHIsMainFeedScroll(sv)) return;
-
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    CGFloat bottomEdge = sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.size.height;
-    if (y > bottomEdge - 4) return;                               // rubber-banding at the very bottom
-
-    // The finger's own velocity decides the direction, so layout shifts (bars hiding, insets changing)
-    // can't be mistaken for scrolling.
-    CGFloat vy = [sv.panGestureRecognizer velocityInView:sv].y;   // finger up (content going down) = negative
-    if (y <= top + 24) { if (gTabHidden) RHSetTabHidden(NO); return; }
-    if (now - gTabToggleAt < 0.5) return;                         // let the animation finish, no flip-flopping
-    if (vy < -220 && y > top + 160 && !gTabHidden) { gTabToggleAt = now; RHSetTabHidden(YES); }
-    else if (vy > 220 && gTabHidden) { gTabToggleAt = now; RHSetTabHidden(NO); }
+    if (gHideTabOn && gTabHidden && y <= top + 8 && CFAbsoluteTimeGetCurrent() - gTabToggleAt > 0.4 && RHIsMainFeedScroll(sv))
+        RHSetTabHidden(NO, @"back at top");
 }
 
 %hook UIScrollView
@@ -192,7 +231,7 @@ static void RHScrollMoved(UIScrollView *sv) {
 %hook UIViewController
 - (void)viewWillAppear:(BOOL)animated {
     %orig;
-    if (gTabHidden && [self.parentViewController isKindOfClass:[UINavigationController class]]) RHSetTabHidden(NO);   // a screen was pushed/popped
+    if (gTabHidden && [self.parentViewController isKindOfClass:[UINavigationController class]]) RHSetTabHidden(NO, @"screen change");   // a screen was pushed/popped
 }
 %end
 
@@ -341,15 +380,64 @@ void RHClearCaches(void) {
 }
 
 // ---------------------------------------------------------------- 6. "Patches" entry in the side drawer (+ 3-finger long-press fallback)
-@interface RHEntryTarget : NSObject
+@interface RHEntryTarget : NSObject <UIGestureRecognizerDelegate>
 + (instancetype)shared;
 - (void)open;
 - (void)longPress:(UILongPressGestureRecognizer *)g;
+- (void)panned:(UIPanGestureRecognizer *)g;
 @end
+
+static __weak UIScrollView *gPanScroll;
+static CGFloat gPanLast, gPanRun;
+static int gPanDir;
+
 @implementation RHEntryTarget
 + (instancetype)shared { static RHEntryTarget *o; static dispatch_once_t t; dispatch_once(&t, ^{ o = [RHEntryTarget new]; }); return o; }
 - (void)open { RHPresentSettings(); }
 - (void)longPress:(UILongPressGestureRecognizer *)g { if (g.state == UIGestureRecognizerStateBegan) RHPresentSettings(); }
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    if (![g isKindOfClass:[UIPanGestureRecognizer class]]) return YES;
+    if (!gHideTabOn) return NO;
+    UIWindow *w = RHKeyWindow();
+    if (!w) return NO;
+    UIView *hit = [w hitTest:[g locationInView:w] withEvent:nil];
+    UIScrollView *found = nil;
+    for (UIView *v = hit; v; v = v.superview) {
+        if ([v isKindOfClass:[UIScrollView class]] && RHIsMainFeedScroll((UIScrollView *)v)) { found = (UIScrollView *)v; break; }
+    }
+    gPanScroll = found;
+    gPanLast = 0; gPanRun = 0; gPanDir = 0;
+    return found != nil;
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)o { return YES; }
+
+// The finger decides: ~30pt of finger-up movement hides the bar, ~24pt of finger-down movement brings it back.
+- (void)panned:(UIPanGestureRecognizer *)g {
+    UIScrollView *sv = gPanScroll;
+    if (!sv || !gHideTabOn) return;
+    CGFloat top = -sv.adjustedContentInset.top, y = sv.contentOffset.y;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    BOOL cooled = now - gTabToggleAt > 0.35;
+    if (g.state == UIGestureRecognizerStateChanged) {
+        CGFloat ty = [g translationInView:g.view].y;
+        CGFloat step = ty - gPanLast;
+        gPanLast = ty;
+        if (step == 0) return;
+        int dir = step > 0 ? 1 : -1;
+        if (dir != gPanDir) { gPanDir = dir; gPanRun = 0; }
+        gPanRun += fabs(step);
+        if (y <= top + 24) { if (gTabHidden && cooled) RHSetTabHidden(NO, @"at top"); return; }
+        if (dir < 0 && gPanRun > 30 && y > top + 120 && !gTabHidden && cooled) RHSetTabHidden(YES, [NSString stringWithFormat:@"swipe up y=%.0f", y]);
+        else if (dir > 0 && gPanRun > 24 && gTabHidden && cooled) RHSetTabHidden(NO, @"swipe down");
+    } else if (g.state == UIGestureRecognizerStateEnded) {
+        CGFloat vy = [g velocityInView:g.view].y;
+        if (fabs(vy) > 900 && cooled) {
+            if (vy < 0 && y > top + 120 && !gTabHidden) RHSetTabHidden(YES, @"flick up");
+            else if (vy > 0 && gTabHidden) RHSetTabHidden(NO, @"flick down");
+        }
+    }
+}
 @end
 
 static const NSInteger kRHDrawerButtonTag = 0x52480001;
@@ -418,6 +506,13 @@ static void new_UDVC_viewDidAppear(UIViewController *self, SEL _cmd, BOOL animat
     g.minimumPressDuration = 0.8;
     g.cancelsTouchesInView = NO;
     [self addGestureRecognizer:g];
+
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[RHEntryTarget shared] action:@selector(panned:)];
+    pan.delegate = [RHEntryTarget shared];
+    pan.cancelsTouchesInView = NO;
+    pan.delaysTouchesBegan = NO;
+    pan.delaysTouchesEnded = NO;
+    [self addGestureRecognizer:pan];
 }
 %end
 

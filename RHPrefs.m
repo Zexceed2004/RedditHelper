@@ -12,6 +12,7 @@ void RHRegisterDefaults(void) {
         RHK_NO_COLLAPSE: @YES,
         RHK_GIF_DL: @YES,
         RHK_HIDE_TAB: @YES,
+        RHK_TAB_MODE: @"slide",
         RHK_COLOR_COMMENTS: @YES,
         RHK_COLOR_THEME: @"classic",
         RHK_OLED_KB: @YES,

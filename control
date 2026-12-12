@@ -1,6 +1,6 @@
 Package: com.user.reddithelper
 Name: RedditHelper
-Version: 1.0.1
+Version: 1.0.2
 Architecture: iphoneos-arm64
 Description: Reddit helper: skip NSFW popup, same-subreddit swipe (incl. NSFW), RedGifs originals, copy text, GIF download, hide tab bar on scroll, comment colors, OLED keyboard, cache cleaner, undo scroll, feed filter, location spoof - with an in-app Patches screen
 Maintainer: you

@@ -250,6 +250,9 @@ static BOOL RHNodeIsVideoish(NSDictionary *node) {
 // Reddit's recommended feed leaves out most NSFW posts. We ask Reddit for the subreddit's own posts and load them
 // in the app's own post format. To keep the player from waiting, this starts the moment the app asks for the swipe
 // feed (in parallel with Reddit's own answer), loads details in parallel batches, and remembers everything.
+static NSString *RHIndexPost(NSDictionary *post);
+static void RHPrefetchRedgifs(NSString *rid);
+
 static NSURLRequest *gDetailsTemplate;     // the app's latest FeedPostDetailsByIds request (replayed for other post ids)
 static NSString *gAuthHeader;
 static NSString *gUserAgent;
@@ -259,6 +262,16 @@ static NSMutableDictionary *gRestNodes;    // t3 id -> post node in the app's fo
 static NSMutableArray *gRestNodeOrder;
 static NSMutableDictionary *gRestPending;  // t5 id -> dispatch_group_t (prefetch running)
 static NSMutableDictionary *gRestStarted;  // t5 id -> NSNumber(CFAbsoluteTime)
+static NSMutableDictionary *gSeedLocks;    // t5 id -> lock object (one listing fetch per subreddit at a time)
+
+static NSObject *RHSeedLock(NSString *seed) {
+    @synchronized (RHLock()) {
+        if (!gSeedLocks) gSeedLocks = [NSMutableDictionary dictionary];
+        NSObject *o = gSeedLocks[seed];
+        if (!o) { o = [NSObject new]; gSeedLocks[seed] = o; }
+        return o;
+    }
+}
 
 static void RHNoteGqlRequest(NSURLRequest *req, NSString *op) {
     if (![req.URL.host.lowercaseString hasPrefix:@"gql"]) return;
@@ -350,19 +363,21 @@ static NSArray<NSDictionary *> *RHParseListing(NSData *d, NSString *sub, NSStrin
 }
 
 static NSArray<NSDictionary *> *RHRestListing(NSString *seed, NSString *sub) {
-    @synchronized (RHLock()) {
-        NSDictionary *c = gSubListing[seed];
-        if (c && [[NSDate date] timeIntervalSinceDate:c[@"t"]] < 900) return c[@"posts"];
+    @synchronized (RHSeedLock(seed)) {
+        @synchronized (RHLock()) {
+            NSDictionary *c = gSubListing[seed];
+            if (c && [[NSDate date] timeIntervalSinceDate:c[@"t"]] < 900) return c[@"posts"];
+        }
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+        NSArray *posts = RHParseListing(RHRestGet([NSString stringWithFormat:@"/r/%@/hot?limit=60&raw_json=1&include_over_18=on", sub]), sub, @"hot");
+        if (!posts.count) posts = RHParseListing(RHRestGet([NSString stringWithFormat:@"/r/%@/new?limit=60&raw_json=1&include_over_18=on", sub]), sub, @"new");
+        RHLog(@"swipe-rest: r/%@ listing %lu posts (%.2fs)", sub, (unsigned long)posts.count, CFAbsoluteTimeGetCurrent() - t0);
+        if (posts.count) @synchronized (RHLock()) {
+            if (!gSubListing) gSubListing = [NSMutableDictionary dictionary];
+            gSubListing[seed] = @{@"t": [NSDate date], @"posts": posts};
+        }
+        return posts;
     }
-    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-    NSArray *posts = RHParseListing(RHRestGet([NSString stringWithFormat:@"/r/%@/hot?limit=75&raw_json=1&include_over_18=on", sub]), sub, @"hot");
-    if (!posts.count) posts = RHParseListing(RHRestGet([NSString stringWithFormat:@"/r/%@/new?limit=75&raw_json=1&include_over_18=on", sub]), sub, @"new");
-    RHLog(@"swipe-rest: r/%@ listing %lu posts (%.2fs)", sub, (unsigned long)posts.count, CFAbsoluteTimeGetCurrent() - t0);
-    if (posts.count) @synchronized (RHLock()) {
-        if (!gSubListing) gSubListing = [NSMutableDictionary dictionary];
-        gSubListing[seed] = @{@"t": [NSDate date], @"posts": posts};
-    }
-    return posts;
 }
 
 static NSArray<NSString *> *RHPickIds(NSArray<NSDictionary *> *posts, int nsfw, BOOL video, NSSet *skip, NSUInteger limit) {
@@ -374,6 +389,15 @@ static NSArray<NSString *> *RHPickIds(NSArray<NSDictionary *> *posts, int nsfw, 
         if (video && ![p[@"vid"] boolValue]) continue;
         [ids addObject:pid];
         if (ids.count >= limit) break;
+    }
+    return ids;
+}
+
+static NSArray<NSString *> *RHPickIdsRelaxed(NSArray<NSDictionary *> *posts, int nsfw, BOOL video, NSSet *skip, NSUInteger limit) {
+    NSArray *ids = RHPickIds(posts, nsfw, video, skip, limit);
+    if (ids.count < 4 && nsfw >= 0) {
+        NSArray *any = RHPickIds(posts, -1, video, skip, limit);       // this subreddit hardly has such posts: take any NSFW-ness
+        if (any.count > ids.count) return any;
     }
     return ids;
 }
@@ -433,7 +457,12 @@ static void RHRestPrepare(NSString *seed, NSString *currentPost, int nsfw, BOOL 
     NSMutableSet *have = [NSMutableSet set];
     @synchronized (RHLock()) { [have addObjectsFromArray:gRestNodes.allKeys]; }
     if (currentPost) [have addObject:currentPost];
-    NSArray *all = RHPickIds(posts, nsfw, video, [NSSet set], want);
+    NSArray *all = RHPickIdsRelaxed(posts, nsfw, video, [NSSet set], want);
+    if (!all.count && posts.count) {
+        int n = 0, v = 0;
+        for (NSDictionary *p in posts) { if ([p[@"nsfw"] boolValue]) n++; if ([p[@"vid"] boolValue]) v++; }
+        RHLog(@"swipe-rest: r/%@ nothing usable: %lu posts, %d nsfw, %d video", sub, (unsigned long)posts.count, n, v);
+    }
     NSMutableArray *missing = [NSMutableArray array];
     for (NSString *pid in all) if (![have containsObject:pid]) [missing addObject:pid];
     CFAbsoluteTime t1 = CFAbsoluteTimeGetCurrent();
@@ -485,7 +514,7 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
     NSMutableSet *skip = [used mutableCopy];
     if (currentPost) [skip addObject:currentPost];
     NSMutableArray *ids = [NSMutableArray array];
-    for (NSString *pid in RHPickIds(posts, curNsfw, wantVideo, skip, 60)) {
+    for (NSString *pid in RHPickIdsRelaxed(posts, curNsfw, wantVideo, skip, 60)) {
         BOOL have; @synchronized (RHLock()) { have = gRestNodes[pid] != nil; }
         if (have) [ids addObject:pid];
     }
@@ -493,7 +522,7 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
         RHRestPrepare(seed, currentPost, curNsfw, wantVideo, 24);
         @synchronized (RHLock()) { sub = gSubNames[seed]; posts = gSubListing[seed][@"posts"]; }
         [ids removeAllObjects];
-        for (NSString *pid in RHPickIds(posts, curNsfw, wantVideo, skip, 60)) {
+        for (NSString *pid in RHPickIdsRelaxed(posts, curNsfw, wantVideo, skip, 60)) {
             BOOL have; @synchronized (RHLock()) { have = gRestNodes[pid] != nil; }
             if (have) [ids addObject:pid];
         }
@@ -514,6 +543,8 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
         [out addObject:edge];
         [used addObject:pid];
         RHCacheNode(node, YES);
+        NSString *rid = RHIndexPost(node);                    // reddit video -> RedGifs original (like every other post)
+        if (rid && added < 16) RHPrefetchRedgifs(rid);        // resolve the first ones now; the rest on demand
         added++;
     }
     RHLog(@"swipe-rest: r/%@ nsfw=%d video=%d -> %lu posts, ready %.2fs after the request", sub ?: @"?", curNsfw, wantVideo,
@@ -523,6 +554,30 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
         @try { RHRestPrepare(seed, currentPost, curNsfw, wantVideo, 48); } @catch (__unused NSException *e) {}
     });
     return added;
+}
+
+// Warm-up: when the feed shows an NSFW video, quietly get that subreddit's list ready, so the first swipe is instant.
+static void RHRestWarmFromNode(NSDictionary *node) {
+    if (!kSameSubredditOnly || !kSameSubNSFWFetch) return;
+    if (![node[@"isNsfw"] isKindOfClass:[NSNumber class]] || ![node[@"isNsfw"] boolValue] || !RHNodeIsVideoish(node)) return;
+    NSString *seed = RHNodeSubredditId(node);
+    NSString *pid = [node[@"id"] isKindOfClass:[NSString class]] ? node[@"id"] : nil;
+    if (!seed.length) return;
+    static NSMutableDictionary *warmed;
+    static dispatch_queue_t q;
+    static int queued;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ warmed = [NSMutableDictionary dictionary]; q = dispatch_queue_create("com.user.reddithelper.warm", DISPATCH_QUEUE_SERIAL); });
+    @synchronized (warmed) {
+        NSDate *last = warmed[seed];
+        if ((last && [[NSDate date] timeIntervalSinceDate:last] < 900) || queued >= 4) return;
+        warmed[seed] = [NSDate date];
+        queued++;
+    }
+    dispatch_async(q, ^{
+        @try { RHRestPrepare(seed, pid, 1, YES, 24); } @catch (__unused NSException *e) {}
+        @synchronized (warmed) { queued--; }
+    });
 }
 
 static NSURLRequest *RHPagedRequest(NSURLRequest *req, NSString *after, NSInteger pageSize, NSString *sort) {
@@ -645,7 +700,13 @@ static NSData *RHFilterRecommended(NSURLRequest *req, NSData *data) {
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
         int pages = 0;
         NSDictionary *pi = conn[@"pageInfo"];
-        while (same.count >= 2 && same.count < 8 && pages < 3 && CFAbsoluteTimeGetCurrent() - t0 < 3.0 &&
+        if (curNsfw < 0 && currentPost) {
+            NSDictionary *ce0 = nil;
+            @synchronized (RHLock()) { ce0 = gNodeCache[currentPost]; }
+            if (ce0) curNsfw = [ce0[@"n"][@"isNsfw"] boolValue] ? 1 : 0;
+        }
+        BOOL restFirst = kSameSubNSFWFetch && curNsfw == 1;      // NSFW: Reddit's next pages hold nothing useful
+        while (!restFirst && same.count >= 2 && same.count < 8 && pages < 3 && CFAbsoluteTimeGetCurrent() - t0 < 3.0 &&
                [pi isKindOfClass:[NSDictionary class]] && [pi[@"hasNextPage"] boolValue] &&
                [pi[@"endCursor"] isKindOfClass:[NSString class]]) {
             NSURLRequest *r2 = RHPagedRequest(req, pi[@"endCursor"], 50, nil);
@@ -944,7 +1005,7 @@ static void RHIndexResponse(NSData *data) {
         id d = j[@"data"];
         id posts = d[@"postsInfoByIds"];
         if ([posts isKindOfClass:[NSArray class]]) {
-            for (id p in posts) if ([p isKindOfClass:[NSDictionary class]]) { RHCacheNode(p, NO); note(RHIndexPost(p)); }
+            for (id p in posts) if ([p isKindOfClass:[NSDictionary class]]) { RHCacheNode(p, NO); note(RHIndexPost(p)); RHRestWarmFromNode(p); }
         }
         id edges = d[@"recommendedMediaFeed"][@"elements"][@"edges"];
         if ([edges isKindOfClass:[NSArray class]]) {
@@ -973,7 +1034,7 @@ static NSURL *RHRedgifsReplacement(NSURL *u) {
     if (!r && rid) {
         // Needed right now: look it up immediately (not behind the background warm-up queue).
         if (!RHRedgifsInFlight(rid)) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ RHLookupRedgifsSync(rid); });
-        int ticks = 50;                                       // wait up to 2.5s for the original video
+        int ticks = [NSThread isMainThread] ? 14 : 50;        // wait up to 0.7s (UI thread) / 2.5s for the original video
         for (int i = 0; !r && i < ticks; i++) {
             usleep(50000);
             @synchronized (RHLock()) { r = gRedgifsURLs[rid]; }
@@ -2134,6 +2195,6 @@ static void RHInsertGifRowFallback(UIView *root) {
 
 %ctor {
     RHRegisterDefaults();
-    RHLog(@"RedditHelper 1.0 loaded");
+    RHLog(@"RedditHelper 1.0.2 loaded");
     RHExtrasInit();
 }

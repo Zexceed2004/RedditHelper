@@ -58,6 +58,7 @@ void RHPresentMapPicker(void);
 #define RHK_NO_COLLAPSE    @"rh.noCommentCollapse"
 #define RHK_GIF_DL         @"rh.gifDownload"
 #define RHK_HIDE_TAB       @"rh.hideTabBar"
+#define RHK_TAB_MODE       @"rh.tabBarMode"
 #define RHK_COLOR_COMMENTS @"rh.colorComments"
 #define RHK_COLOR_THEME    @"rh.colorTheme"
 #define RHK_OLED_KB        @"rh.oledKeyboard"

@@ -34,6 +34,7 @@ static NSDictionary *A(NSString *title, NSString *sub, NSString *act) { return @
             ]},
             @{@"h": @"Navigation", @"rows": @[
                 T(@"Hide tab bar while scrolling", @"Hides when you scroll down, returns when you scroll up", RHK_HIDE_TAB),
+                A(@"Tab bar style", nil, @"tabmode"),
                 T(@"Undo scroll to top", @"Tap the status bar again to return to where you were", RHK_UNDO_SCROLL),
             ]},
             @{@"h": @"Keyboard", @"rows": @[
@@ -113,6 +114,7 @@ static NSDictionary *A(NSString *title, NSString *sub, NSString *act) { return @
         NSString *act = row[@"act"];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         if ([act isEqualToString:@"cache"]) { cell.detailTextLabel.text = self.cacheText; cell.accessoryType = UITableViewCellAccessoryNone; }
+        if ([act isEqualToString:@"tabmode"]) cell.detailTextLabel.text = [RHPrefString(RHK_TAB_MODE) capitalizedString];
         if ([act isEqualToString:@"theme"]) cell.detailTextLabel.text = [RHPrefString(RHK_COLOR_THEME) capitalizedString];
         if ([act isEqualToString:@"map"] && RHLocationSpoofActive())
             cell.detailTextLabel.text = [NSString stringWithFormat:@"%.4f, %.4f", RHPrefDouble(RHK_LOC_LAT), RHPrefDouble(RHK_LOC_LON)];
@@ -145,6 +147,18 @@ static NSDictionary *A(NSString *title, NSString *sub, NSString *act) { return @
         for (NSString *t in @[@"classic", @"ocean", @"colorblind"]) {
             [a addAction:[UIAlertAction actionWithTitle:[t capitalizedString] style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
                 RHPrefSetString(RHK_COLOR_THEME, t);
+                [self.tableView reloadData];
+            }]];
+        }
+        [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        a.popoverPresentationController.sourceView = self.view;
+        a.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2, 1, 1);
+        [self presentViewController:a animated:YES completion:nil];
+    } else if ([act isEqualToString:@"tabmode"]) {
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Tab bar style" message:@"Slide moves it off screen, Fade makes it invisible, Both does both. If one misbehaves, try another." preferredStyle:UIAlertControllerStyleActionSheet];
+        for (NSString *t in @[@"slide", @"fade", @"both"]) {
+            [a addAction:[UIAlertAction actionWithTitle:[t capitalizedString] style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+                RHPrefSetString(RHK_TAB_MODE, t);
                 [self.tableView reloadData];
             }]];
         }
