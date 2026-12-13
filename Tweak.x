@@ -580,6 +580,17 @@ static void RHRestWarmFromNode(NSDictionary *node) {
     });
 }
 
+// Diagnostics: what the app asks the swipe feed for (page size, cursor, which post it started from).
+static void RHLogFeedRequest(NSURLRequest *req) {
+    id j = req.HTTPBody.length ? [NSJSONSerialization JSONObjectWithData:req.HTTPBody options:0 error:nil] : nil;
+    id vars = [j isKindOfClass:[NSDictionary class]] ? j[@"variables"] : nil;
+    id ctx = [vars isKindOfClass:[NSDictionary class]] ? vars[@"mediaFeedContext"] : nil;
+    NSString *after = [vars[@"after"] isKindOfClass:[NSString class]] ? vars[@"after"] : @"-";
+    RHLog(@"feed-request: after=%@ pageSize=%@ endpoint=%@ postId=%@ type=%@ seeds=%@", after, vars[@"pageSize"],
+          [ctx isKindOfClass:[NSDictionary class]] ? ctx[@"feedEndpoint"] : @"?", [ctx isKindOfClass:[NSDictionary class]] ? ctx[@"postId"] : @"?",
+          [ctx isKindOfClass:[NSDictionary class]] ? ctx[@"postType"] : @"?", [ctx isKindOfClass:[NSDictionary class]] ? [ctx[@"seedSubredditIds"] componentsJoinedByString:@","] : @"?");
+}
+
 static NSURLRequest *RHPagedRequest(NSURLRequest *req, NSString *after, NSInteger pageSize, NSString *sort) {
     if (!req.HTTPBody.length) return nil;
     id j = [NSJSONSerialization JSONObjectWithData:req.HTTPBody options:NSJSONReadingMutableContainers error:nil];
@@ -813,6 +824,12 @@ static NSData *RHFilterRecommended(NSURLRequest *req, NSData *data) {
         if (fromCache > 0 || fromRest > 0) RHStopPaging(conn);          // Reddit's next page would be SFW posts again
         RHLog(@"filter: final %lu (same %lu, subreddit %lu, cache %lu, related %d) after %d extra pages", (unsigned long)out.count,
               (unsigned long)same.count, (unsigned long)fromRest, (unsigned long)fromCache, usedRelated, pages);
+        {   // diagnostics: which posts the player was given, and whether it may ask for more
+            NSMutableArray *dbgIds = [NSMutableArray array];
+            for (NSDictionary *de in out) { id di = de[@"node"][@"id"]; if ([di isKindOfClass:[NSString class]]) [dbgIds addObject:[di hasPrefix:@"t3_"] ? [di substringFromIndex:3] : di]; }
+            NSDictionary *dpi = [conn[@"pageInfo"] isKindOfClass:[NSDictionary class]] ? conn[@"pageInfo"] : nil;
+            RHLog(@"feed-list: current=%@ ids=%@ hasNext=%@ cursor=%@", currentPost ?: @"?", [dbgIds componentsJoinedByString:@","], dpi[@"hasNextPage"], dpi[@"endCursor"]);
+        }
         NSData *res = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
         return res ?: data;
     } @catch (NSException *e) {
@@ -878,6 +895,10 @@ static NSString *RHGetRedgifsToken(void) {
     }
     RHLog(@"redgifs token fail status=%ld", (long)st);
     if (st == 429 || st == 403) @synchronized (RHLock()) { gRGBackoffUntil = [NSDate dateWithTimeIntervalSinceNow:90]; }
+    else if (st == 0 || st >= 500) {                      // RedGifs unreachable: use Reddit's copy for a while instead of waiting on every video
+        @synchronized (RHLock()) { gRGBackoffUntil = [NSDate dateWithTimeIntervalSinceNow:45]; }
+        RHLog(@"redgifs: unreachable, using Reddit copies for 45s");
+    }
     return nil;
 }
 
@@ -898,6 +919,7 @@ static NSURL *RHLookupRedgifsSync(NSString *rid) {
         [gRedgifsInFlight addObject:rid];
     }
     NSURL *result = nil;
+    NSInteger finalSt = 0;
     NSString *tok = RHGetRedgifsToken();
     if (tok) {
         NSInteger st = 0;
@@ -908,6 +930,7 @@ static NSURL *RHLookupRedgifsSync(NSString *rid) {
             if (tok2) d = RHSyncGet([NSURL URLWithString:[@"https://api.redgifs.com/v2/gifs/" stringByAppendingString:rid]], tok2, &st, 4);
         }
         id j = d.length ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+        finalSt = st;
         NSDictionary *urls = ([j isKindOfClass:[NSDictionary class]] && [j[@"gif"] isKindOfClass:[NSDictionary class]]) ? j[@"gif"][@"urls"] : nil;
         NSString *mp4 = nil;
         if ([urls isKindOfClass:[NSDictionary class]]) mp4 = [urls[@"hd"] isKindOfClass:[NSString class]] ? urls[@"hd"] : urls[@"sd"];
@@ -922,12 +945,15 @@ static NSURL *RHLookupRedgifsSync(NSString *rid) {
             if (st == 429 || st == 401 || st == 403) {
                 @synchronized (RHLock()) { gRGBackoffUntil = [NSDate dateWithTimeIntervalSinceNow:90]; gRGToken = nil; }
                 RHLog(@"redgifs: backing off 90s (status %ld)", (long)st);
+            } else if (st == 0 || st >= 500) {
+                @synchronized (RHLock()) { gRGBackoffUntil = [NSDate dateWithTimeIntervalSinceNow:45]; }
+                RHLog(@"redgifs: unreachable (status %ld), using Reddit copies for 45s", (long)st);
             }
         }
     }
     @synchronized (RHLock()) {
         [gRedgifsInFlight removeObject:rid];
-        if (result) gRedgifsURLs[rid] = result; else gRedgifsFailed[rid] = [NSDate date];
+        if (result) gRedgifsURLs[rid] = result; else gRedgifsFailed[rid] = (finalSt == 410 || finalSt == 404) ? [NSDate dateWithTimeIntervalSinceNow:3600] : [NSDate date];
     }
     return result;
 }
@@ -1031,13 +1057,22 @@ static NSURL *RHRedgifsReplacement(NSURL *u) {
         rid = gVRedditToRedgifs[comps[1]];
         if (rid) r = gRedgifsURLs[rid];
     }
-    if (!r && rid) {
+    BOOL skip = NO;
+    if (!r && rid) @synchronized (RHLock()) {
+        NSDate *f = gRedgifsFailed[rid];
+        if ((gRGBackoffUntil && [gRGBackoffUntil timeIntervalSinceNow] > 0) || (f && [[NSDate date] timeIntervalSinceDate:f] < 30)) skip = YES;
+    }
+    if (!r && rid && !skip) {
         // Needed right now: look it up immediately (not behind the background warm-up queue).
         if (!RHRedgifsInFlight(rid)) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ RHLookupRedgifsSync(rid); });
-        int ticks = [NSThread isMainThread] ? 14 : 50;        // wait up to 0.7s (UI thread) / 2.5s for the original video
+        int ticks = [NSThread isMainThread] ? 14 : 30;        // wait up to 0.7s (UI thread) / 1.5s for the original video
         for (int i = 0; !r && i < ticks; i++) {
             usleep(50000);
-            @synchronized (RHLock()) { r = gRedgifsURLs[rid]; }
+            @synchronized (RHLock()) {
+                r = gRedgifsURLs[rid];
+                NSDate *f = gRedgifsFailed[rid];
+                if (!r && ((gRGBackoffUntil && [gRGBackoffUntil timeIntervalSinceNow] > 0) || (f && [[NSDate date] timeIntervalSinceDate:f] < 30))) break;   // lookup failed: stop waiting
+            }
         }
         if (!r) RHLog(@"redgifs: no original yet for %@ (%@) - using Reddit copy", comps[1], rid);
     }
@@ -2061,6 +2096,7 @@ static void RHInsertGifRowFallback(UIView *root) {
     RHNoteMediaURL(request.URL);
     NSString *op = RHOpName(request);
     RHNoteGqlRequest(request, op);
+    if ([op isEqualToString:@"RecommendedMedia"]) RHLogFeedRequest(request);
     if ([op isEqualToString:@"RecommendedMedia"] && kSameSubredditOnly && kSameSubNSFWFetch) RHRestPrefetchForRequest(request);
     BOOL isGql = [request.URL.host.lowercaseString hasPrefix:@"gql"];
     BOOL filterOp = isGql && RHFilterWantsOp(op);
@@ -2075,7 +2111,15 @@ static void RHInsertGifRowFallback(UIView *root) {
         }
         NSURLRequest *use = sent;
         void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
-            if (!(d.length && !e)) { completionHandler(d, r, e); return; }
+            if (!(d.length && !e)) {
+                if (recommended) RHLog(@"feed: RecommendedMedia FAILED status=%ld error=%@ bytes=%lu", (long)([r isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)r).statusCode : 0), e ? [NSString stringWithFormat:@"%@ %ld", e.domain, (long)e.code] : @"none", (unsigned long)d.length);
+                completionHandler(d, r, e);
+                return;
+            }
+            if (recommended) {
+                BOOL hasErrors = [d rangeOfData:[@"\"errors\"" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:NSMakeRange(0, d.length)].location != NSNotFound;
+                RHLog(@"feed: RecommendedMedia answered status=%ld bytes=%lu%@", (long)([r isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)r).statusCode : 0), (unsigned long)d.length, hasErrors ? @" (contains GraphQL errors)" : @"");
+            }
             // Heavy work happens on our own queue so Reddit's other network replies are never held up.
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 RHIndexResponse(d);                 // start the RedGifs lookups before anything else
@@ -2195,6 +2239,6 @@ static void RHInsertGifRowFallback(UIView *root) {
 
 %ctor {
     RHRegisterDefaults();
-    RHLog(@"RedditHelper 1.0.2 loaded");
+    RHLog(@"RedditHelper 1.0.4 loaded");
     RHExtrasInit();
 }

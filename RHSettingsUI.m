@@ -59,6 +59,7 @@ static NSDictionary *A(NSString *title, NSString *sub, NSString *act) { return @
             ]},
             @{@"h": @"Debug", @"f": @"Settings that change hooks are safest after fully closing and reopening Reddit.", @"rows": @[
                 T(@"Write debug log", @"Documents/RedditHelper.log", RHK_DEBUG_LOG),
+                A(@"Add marker to log", @"Tap this right after something goes wrong", @"mark"),
                 A(@"Share debug log", nil, @"share"),
                 A(@"Delete debug log", nil, @"deletelog"),
             ]},
@@ -175,6 +176,11 @@ static NSDictionary *A(NSString *title, NSString *sub, NSString *act) { return @
         av.popoverPresentationController.sourceView = self.view;
         av.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2, 1, 1);
         [self presentViewController:av animated:YES completion:nil];
+    } else if ([act isEqualToString:@"mark"]) {
+        UIViewController *under = self.presentingViewController;
+        while (under.presentedViewController && under.presentedViewController != self.navigationController) under = under.presentedViewController;
+        RHLog(@"=== MARKER: something went wrong here (screen under settings: %@) ===", NSStringFromClass([under class]));
+        RHToast(@"Marker added");
     } else if ([act isEqualToString:@"deletelog"]) {
         [[NSFileManager defaultManager] removeItemAtPath:RHLogPath() error:nil];
         RHToast(@"Log deleted");

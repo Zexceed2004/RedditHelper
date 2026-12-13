@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <substrate.h>
+#import <AVFoundation/AVFoundation.h>
 #import "RHCommon.h"
 
 // ---------------------------------------------------------------- helpers
@@ -517,8 +518,33 @@ static void new_UDVC_viewDidAppear(UIViewController *self, SEL _cmd, BOOL animat
 %end
 
 // ---------------------------------------------------------------- init
+static void RHObservePlayerProblems(void) {
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    static int logs = 0;
+    NSString *(^desc)(AVPlayerItem *) = ^NSString *(AVPlayerItem *item) {
+        AVAsset *a = item.asset;
+        NSURL *u = [a isKindOfClass:[AVURLAsset class]] ? ((AVURLAsset *)a).URL : nil;
+        return [NSString stringWithFormat:@"%@%@", u.host ?: @"(file/none)", u.lastPathComponent ? [@"/" stringByAppendingString:u.lastPathComponent] : @""];
+    };
+    [nc addObserverForName:AVPlayerItemFailedToPlayToEndTimeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        if (logs++ > 80) return;
+        NSError *err = n.userInfo[AVPlayerItemFailedToPlayToEndTimeErrorKey];
+        RHLog(@"player: FAILED %@ error=%@ %ld", desc(n.object), err.domain, (long)err.code);
+    }];
+    [nc addObserverForName:AVPlayerItemPlaybackStalledNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        if (logs++ > 80) return;
+        RHLog(@"player: STALLED %@", desc(n.object));
+    }];
+    [nc addObserverForName:AVPlayerItemNewErrorLogEntryNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        if (logs++ > 80) return;
+        AVPlayerItemErrorLogEvent *ev = ((AVPlayerItem *)n.object).errorLog.events.lastObject;
+        RHLog(@"player: error log %@ status=%ld %@ %@", desc(n.object), (long)ev.errorStatusCode, ev.errorDomain, ev.errorComment ?: @"");
+    }];
+}
+
 void RHExtrasInit(void) {
     RHRefreshHotPrefs();
+    RHObservePlayerProblems();
     [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification object:nil queue:nil
                                                   usingBlock:^(NSNotification *n) { RHRefreshHotPrefs(); }];
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
