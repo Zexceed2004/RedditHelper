@@ -221,9 +221,21 @@ static NSData *RHSyncFetch(NSURLRequest *req) {
 static NSMutableDictionary *gNodeCache;     // post id -> @{@"n": node, @"rec": BOOL}
 static NSMutableArray *gNodeOrder;          // ids, in the order the app loaded them
 
+static NSMutableDictionary *gVidToPost;     // v.redd.it video id -> post id (diagnostics)
+static NSArray *gLastServedIds;             // post ids of the latest swipe list (diagnostics)
+
 static void RHCacheNode(NSDictionary *node, BOOL isRecNode) {
     NSString *nid = node[@"id"];
     if (![nid isKindOfClass:[NSString class]]) return;
+    if (RHPrefBool(RHK_DEBUG_LOG) && [node[@"media"] isKindOfClass:[NSDictionary class]]) {
+        NSData *md = [NSJSONSerialization dataWithJSONObject:node[@"media"] options:0 error:nil];
+        NSString *ms = md ? [[NSString alloc] initWithData:md encoding:NSUTF8StringEncoding] : nil;
+        static NSRegularExpression *reVid; static dispatch_once_t once;
+        dispatch_once(&once, ^{ reVid = [NSRegularExpression regularExpressionWithPattern:@"v\\.redd\\.it\\\\?/([a-z0-9]+)" options:0 error:nil]; });
+        NSTextCheckingResult *m = ms ? [reVid firstMatchInString:ms options:0 range:NSMakeRange(0, ms.length)] : nil;
+        if (m) @synchronized (RHLock()) { if (!gVidToPost) gVidToPost = [NSMutableDictionary dictionary]; gVidToPost[[ms substringWithRange:[m rangeAtIndex:1]]] = nid; }
+    }
+
     @synchronized (RHLock()) {
         if (!gNodeCache) { gNodeCache = [NSMutableDictionary dictionary]; gNodeOrder = [NSMutableArray array]; }
         if (!gNodeCache[nid]) {
@@ -357,7 +369,16 @@ static NSArray<NSDictionary *> *RHParseListing(NSData *d, NSString *sub, NSStrin
         NSString *dom = [p[@"domain"] isKindOfClass:[NSString class]] ? [p[@"domain"] lowercaseString] : @"";
         NSString *hint = [p[@"post_hint"] isKindOfClass:[NSString class]] ? p[@"post_hint"] : @"";
         BOOL vid = [p[@"is_video"] boolValue] || [hint containsString:@"video"] || [dom containsString:@"redgifs"] || [dom isEqualToString:@"v.redd.it"];
-        [posts addObject:@{@"id": name, @"nsfw": @([p[@"over_18"] boolValue]), @"vid": @(vid)}];
+        double created = [p[@"created_utc"] isKindOfClass:[NSNumber class]] ? [p[@"created_utc"] doubleValue] : 0;
+        double age = created > 0 ? [[NSDate date] timeIntervalSince1970] - created : 0;
+        [posts addObject:@{@"id": name, @"nsfw": @([p[@"over_18"] boolValue]), @"vid": @(vid), @"age": @(age)}];
+    }
+    // Old leftovers (pinned or announcement-style posts) can sit at the top of "hot"; drop them when there are plenty of fresh posts.
+    NSMutableArray *fresh = [NSMutableArray array];
+    for (NSDictionary *p in posts) if ([p[@"age"] doubleValue] < 90 * 86400) [fresh addObject:p];
+    if (fresh.count >= 12 && fresh.count < posts.count) {
+        RHLog(@"swipe-rest: r/%@ dropped %lu old posts from the list", sub, (unsigned long)(posts.count - fresh.count));
+        return fresh;
     }
     return posts;
 }
@@ -528,7 +549,7 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
         }
     }
     NSSet *refKeys = [NSSet setWithArray:[refNode allKeys]];
-    NSUInteger added = 0;
+    NSUInteger added = 0, dropped = 0;
     for (NSString *pid in ids) {
         NSDictionary *node = nil;
         @synchronized (RHLock()) { node = gRestNodes[pid]; }
@@ -536,6 +557,7 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
         NSMutableSet *missing = [refKeys mutableCopy];
         [missing minusSet:[NSSet setWithArray:[node allKeys]]];
         if (missing.count > 8) continue;
+        if (wantVideo && !RHNodeIsVideoish(node)) { dropped++; continue; }       // no Reddit-hosted video: the player would only show a spinner
         NSMutableDictionary *ad = [node mutableCopy];
         for (NSString *k in missing) ad[k] = [NSNull null];
         NSMutableDictionary *edge = [refEdge mutableCopy];
@@ -547,8 +569,8 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
         if (rid && added < 16) RHPrefetchRedgifs(rid);        // resolve the first ones now; the rest on demand
         added++;
     }
-    RHLog(@"swipe-rest: r/%@ nsfw=%d video=%d -> %lu posts, ready %.2fs after the request", sub ?: @"?", curNsfw, wantVideo,
-          (unsigned long)added, CFAbsoluteTimeGetCurrent() - started);
+    RHLog(@"swipe-rest: r/%@ nsfw=%d video=%d -> %lu posts (%lu skipped: no playable video), ready %.2fs after the request", sub ?: @"?", curNsfw, wantVideo,
+          (unsigned long)added, (unsigned long)dropped, CFAbsoluteTimeGetCurrent() - started);
     // warm the cache for next time (more posts of this subreddit)
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @try { RHRestPrepare(seed, currentPost, curNsfw, wantVideo, 48); } @catch (__unused NSException *e) {}
@@ -828,6 +850,7 @@ static NSData *RHFilterRecommended(NSURLRequest *req, NSData *data) {
             NSMutableArray *dbgIds = [NSMutableArray array];
             for (NSDictionary *de in out) { id di = de[@"node"][@"id"]; if ([di isKindOfClass:[NSString class]]) [dbgIds addObject:[di hasPrefix:@"t3_"] ? [di substringFromIndex:3] : di]; }
             NSDictionary *dpi = [conn[@"pageInfo"] isKindOfClass:[NSDictionary class]] ? conn[@"pageInfo"] : nil;
+            gLastServedIds = [dbgIds copy];
             RHLog(@"feed-list: current=%@ ids=%@ hasNext=%@ cursor=%@", currentPost ?: @"?", [dbgIds componentsJoinedByString:@","], dpi[@"hasNextPage"], dpi[@"endCursor"]);
         }
         NSData *res = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
@@ -886,7 +909,13 @@ static NSString *RHGetRedgifsToken(void) {
         if (gRGToken && gRGTokenDate && [[NSDate date] timeIntervalSinceDate:gRGTokenDate] < 1200) return gRGToken;
     }
     NSInteger st = 0;
-    NSData *d = RHSyncGet([NSURL URLWithString:@"https://api.redgifs.com/v2/auth/temporary"], nil, &st, 4);
+    NSData *d = nil;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        st = 0;
+        d = RHSyncGet([NSURL URLWithString:@"https://api.redgifs.com/v2/auth/temporary"], nil, &st, 6);
+        if (d.length || st != 0) break;
+        usleep(600000);
+    }
     id j = d.length ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
     NSString *t = [j isKindOfClass:[NSDictionary class]] ? j[@"token"] : nil;
     if ([t isKindOfClass:[NSString class]] && t.length) {
@@ -896,8 +925,8 @@ static NSString *RHGetRedgifsToken(void) {
     RHLog(@"redgifs token fail status=%ld", (long)st);
     if (st == 429 || st == 403) @synchronized (RHLock()) { gRGBackoffUntil = [NSDate dateWithTimeIntervalSinceNow:90]; }
     else if (st == 0 || st >= 500) {                      // RedGifs unreachable: use Reddit's copy for a while instead of waiting on every video
-        @synchronized (RHLock()) { gRGBackoffUntil = [NSDate dateWithTimeIntervalSinceNow:45]; }
-        RHLog(@"redgifs: unreachable, using Reddit copies for 45s");
+        @synchronized (RHLock()) { gRGBackoffUntil = [NSDate dateWithTimeIntervalSinceNow:(st == 0 ? 6 : 30)]; }
+        RHLog(@"redgifs: unreachable, using Reddit copies for a moment");
     }
     return nil;
 }
@@ -946,8 +975,8 @@ static NSURL *RHLookupRedgifsSync(NSString *rid) {
                 @synchronized (RHLock()) { gRGBackoffUntil = [NSDate dateWithTimeIntervalSinceNow:90]; gRGToken = nil; }
                 RHLog(@"redgifs: backing off 90s (status %ld)", (long)st);
             } else if (st == 0 || st >= 500) {
-                @synchronized (RHLock()) { gRGBackoffUntil = [NSDate dateWithTimeIntervalSinceNow:45]; }
-                RHLog(@"redgifs: unreachable (status %ld), using Reddit copies for 45s", (long)st);
+                @synchronized (RHLock()) { gRGBackoffUntil = [NSDate dateWithTimeIntervalSinceNow:(st == 0 ? 6 : 30)]; }
+                RHLog(@"redgifs: unreachable (status %ld), using Reddit copies for a moment", (long)st);
             }
         }
     }
@@ -2167,7 +2196,14 @@ static void RHInsertGifRowFallback(UIView *root) {
     NSURL *use = RHRedgifsReplacement(URL);
     if (kLogVideoURLs) {
         NSString *full = URL.absoluteString ?: @"";
-        RHLog(@"video: %@%@ [%@]", URL.host, URL.path, [full substringToIndex:MIN(full.length, 220)]);
+        NSString *vidId = URL.pathComponents.count > 1 ? URL.pathComponents[1] : nil;
+        NSString *ownerPost = nil; NSInteger listIdx = -1;
+        @synchronized (RHLock()) {
+            ownerPost = vidId ? gVidToPost[vidId] : nil;
+            if (ownerPost) { NSUInteger ix = [gLastServedIds indexOfObject:[ownerPost hasPrefix:@"t3_"] ? [ownerPost substringFromIndex:3] : ownerPost]; listIdx = ix == NSNotFound ? -1 : (NSInteger)ix; }
+        }
+        RHLog(@"video: %@%@ post=%@ listIdx=%ld [%@]", URL.host, URL.path, ownerPost ?: @"?", (long)listIdx, [full substringToIndex:MIN(full.length, 220)]);
+
     }
     return %orig(use, options);
 }
@@ -2239,6 +2275,6 @@ static void RHInsertGifRowFallback(UIView *root) {
 
 %ctor {
     RHRegisterDefaults();
-    RHLog(@"RedditHelper 1.0.4 loaded");
+    RHLog(@"RedditHelper 1.0.5 loaded");
     RHExtrasInit();
 }
