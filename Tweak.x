@@ -773,6 +773,14 @@ static NSData *RHFilterRecommended(NSURLRequest *req, NSData *data) {
             fromRest = RHAppendSubredditPosts(out, used, seeds[0], currentPost, curNsfw,
                                               [ctx[@"postType"] isKindOfClass:[NSString class]] && [ctx[@"postType"] isEqualToString:@"VIDEO"],
                                               refEdge, refNode);
+            if (fromRest >= 6) {      // Reddit's own "same subreddit" pick is usually an ancient post that never plays; the subreddit list is better
+                NSMutableArray *kept = [NSMutableArray array];
+                for (id e in out) if (![same containsObject:e]) [kept addObject:e];
+                if (kept.count && kept.count < out.count) {
+                    RHLog(@"filter: dropped Reddit's own %lu same-subreddit pick(s) in favour of the subreddit list", (unsigned long)(out.count - kept.count));
+                    [out setArray:kept];
+                }
+            }
         }
 
         // Not enough posts of this subreddit from the server (NSFW seeds): use posts the app itself
@@ -2275,6 +2283,6 @@ static void RHInsertGifRowFallback(UIView *root) {
 
 %ctor {
     RHRegisterDefaults();
-    RHLog(@"RedditHelper 1.0.5 loaded");
+    RHLog(@"RedditHelper 1.0.6 loaded");
     RHExtrasInit();
 }
