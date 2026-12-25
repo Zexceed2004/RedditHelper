@@ -529,6 +529,30 @@ static void RHRestPrefetchForRequest(NSURLRequest *req) {
     });
 }
 
+// Diagnostics: how an added post differs from a post in Reddit's own swipe reply. Logs key paths and types only.
+static void RHShapeDiff(id ref, id node, NSString *path, NSMutableSet *seen, int depth) {
+    if (depth > 12 || seen.count >= 150) return;
+    NSString *issue = nil;
+    if ([ref isKindOfClass:[NSDictionary class]] && [node isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *a = ref, *b = node;
+        if (a[@"__typename"] && b[@"__typename"] && ![a[@"__typename"] isEqual:b[@"__typename"]]) {
+            issue = [NSString stringWithFormat:@"typename %@ %@ vs %@", path, a[@"__typename"], b[@"__typename"]];
+        } else {
+            NSMutableSet *keys = [NSMutableSet setWithArray:a.allKeys];
+            [keys addObjectsFromArray:b.allKeys];
+            for (NSString *k in keys) RHShapeDiff(a[k], b[k], [NSString stringWithFormat:@"%@.%@", path, k], seen, depth + 1);
+            return;
+        }
+    } else if ([ref isKindOfClass:[NSArray class]] && [node isKindOfClass:[NSArray class]]) {
+        if ([ref count] && [node count]) RHShapeDiff([ref firstObject], [node firstObject], [path stringByAppendingString:@"[0]"], seen, depth + 1);
+        return;
+    } else if (!ref) issue = [@"extra " stringByAppendingString:path];
+    else if (!node) issue = [@"missing " stringByAppendingString:path];
+    else if ((ref == [NSNull null]) != (node == [NSNull null])) issue = [(node == [NSNull null] ? @"null-in-added " : @"null-in-reddit ") stringByAppendingString:path];
+    else if ([ref isKindOfClass:[NSString class]] != [node isKindOfClass:[NSString class]]) issue = [@"type " stringByAppendingString:path];
+    if (issue && ![seen containsObject:issue]) { [seen addObject:issue]; RHLog(@"shapediff: %@", issue); }
+}
+
 // Appends edges for posts of the subreddit `seed` (same NSFW-ness as the current post) to `out`.
 static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used, NSString *seed, NSString *currentPost,
                                          int curNsfw, BOOL wantVideo, NSDictionary *refEdge, NSDictionary *refNode) {
@@ -559,6 +583,7 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
     }
     NSSet *refKeys = [NSSet setWithArray:[refNode allKeys]];
     NSUInteger added = 0, dropped = 0, misshaped = 0;
+    NSMutableSet *shapeSeen = [NSMutableSet set];
     for (NSString *pid in ids) {
         NSDictionary *node = nil;
         @synchronized (RHLock()) { node = gRestNodes[pid]; }
@@ -570,6 +595,7 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
             continue;
         }
         if (wantVideo && !RHNodeIsVideoish(node)) { dropped++; continue; }       // no Reddit-hosted video: the player would only show a spinner
+        if (added < 5 && RHPrefBool(RHK_DEBUG_LOG)) RHShapeDiff(refNode, node, @"node", shapeSeen, 0);
         NSMutableDictionary *ad = [node mutableCopy];
         for (NSString *k in missing) ad[k] = [NSNull null];
         NSMutableDictionary *edge = [refEdge mutableCopy];
