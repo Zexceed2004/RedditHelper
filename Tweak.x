@@ -553,6 +553,9 @@ static void RHShapeDiff(id ref, id node, NSString *path, NSMutableSet *seen, int
     if (issue && ![seen containsObject:issue]) { [seen addObject:issue]; RHLog(@"shapediff: %@", issue); }
 }
 
+// TEMPORARY test build: swipe list = Reddit's own same-subreddit pick, then ONE added post. Set to 0 to restore.
+#define RH_SWIPE_TEST 1
+
 // Appends edges for posts of the subreddit `seed` (same NSFW-ness as the current post) to `out`.
 static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used, NSString *seed, NSString *currentPost,
                                          int curNsfw, BOOL wantVideo, NSDictionary *refEdge, NSDictionary *refNode) {
@@ -585,6 +588,7 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
     NSUInteger added = 0, dropped = 0, misshaped = 0;
     NSMutableSet *shapeSeen = [NSMutableSet set];
     for (NSString *pid in ids) {
+        if (RH_SWIPE_TEST && added >= 1) break;
         NSDictionary *node = nil;
         @synchronized (RHLock()) { node = gRestNodes[pid]; }
         if (!node || [used containsObject:pid]) continue;
@@ -834,7 +838,7 @@ static NSData *RHFilterRecommended(NSURLRequest *req, NSData *data) {
         // Not enough posts of this subreddit from the server (NSFW seeds): use posts the app itself
         // already loaded (home / subreddit feed), same NSFW-ness, same subreddit first.
         NSUInteger fromCache = 0;
-        if (same.count + fromRest < 4 && refEdge) {
+        if (!RH_SWIPE_TEST && same.count + fromRest < 4 && refEdge) {
             NSDictionary *curEntry = nil;
             NSArray *order = nil;
             @synchronized (RHLock()) { curEntry = currentPost ? gNodeCache[currentPost] : nil; order = [gNodeOrder copy]; }
@@ -888,7 +892,7 @@ static NSData *RHFilterRecommended(NSURLRequest *req, NSData *data) {
 
         // Reddit's own related posts (only the kind that matches the current post's NSFW-ness).
         BOOL usedRelated = NO;
-        if (same.count + fromRest + fromCache < 4 && curNsfw >= 0) {
+        if (!RH_SWIPE_TEST && same.count + fromRest + fromCache < 4 && curNsfw >= 0) {
             usedRelated = YES;
             NSUInteger n = 0;
             for (NSDictionary *r in related) { if (([r[@"nsfw"] boolValue] ? 1 : 0) != curNsfw) continue; [out addObject:r[@"edge"]]; if (++n >= 30) break; }
