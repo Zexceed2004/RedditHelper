@@ -553,8 +553,26 @@ static void RHShapeDiff(id ref, id node, NSString *path, NSMutableSet *seen, int
     if (issue && ![seen containsObject:issue]) { [seen addObject:issue]; RHLog(@"shapediff: %@", issue); }
 }
 
-// TEMPORARY test build: swipe list = Reddit's own same-subreddit pick, then ONE added post. Set to 0 to restore.
+// TEMPORARY test build: swipe list = Reddit's own pick, a trimmed added post, a relabelled copy of the pick. Set to 0 to restore.
 #define RH_SWIPE_TEST 1
+
+// Returns `val` cut down to the keys that `ref` (a post from Reddit's own swipe reply) has, at every level.
+static id RHConform(id ref, id val, int depth) {
+    if (depth > 20) return val;
+    if ([ref isKindOfClass:[NSDictionary class]] && [val isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *a = ref, *b = val;
+        if (a[@"__typename"] && ![a[@"__typename"] isEqual:b[@"__typename"]]) return val;   // different union member
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        for (NSString *k in a) out[k] = RHConform(a[k], b[k] ?: [NSNull null], depth + 1);
+        return out;
+    }
+    if ([ref isKindOfClass:[NSArray class]] && [val isKindOfClass:[NSArray class]] && [ref count]) {
+        NSMutableArray *out = [NSMutableArray array];
+        for (id e in (NSArray *)val) [out addObject:RHConform([ref firstObject], e, depth + 1)];
+        return out;
+    }
+    return val;
+}
 
 // Appends edges for posts of the subreddit `seed` (same NSFW-ness as the current post) to `out`.
 static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used, NSString *seed, NSString *currentPost,
@@ -588,7 +606,7 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
     NSUInteger added = 0, dropped = 0, misshaped = 0;
     NSMutableSet *shapeSeen = [NSMutableSet set];
     for (NSString *pid in ids) {
-        if (RH_SWIPE_TEST && added >= 1) break;
+        if (RH_SWIPE_TEST && added >= 2) break;
         NSDictionary *node = nil;
         @synchronized (RHLock()) { node = gRestNodes[pid]; }
         if (!node || [used containsObject:pid]) continue;
@@ -602,6 +620,11 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
         if (added < 5 && RHPrefBool(RHK_DEBUG_LOG)) RHShapeDiff(refNode, node, @"node", shapeSeen, 0);
         NSMutableDictionary *ad = [node mutableCopy];
         for (NSString *k in missing) ad[k] = [NSNull null];
+        if (RH_SWIPE_TEST) {
+            if (added == 0) ad = RHConform(refNode, node, 0);
+            else { ad = [refNode mutableCopy]; ad[@"id"] = pid; ad[@"title"] = @"TEST CLONE"; }
+            RHLog(@"swipe-test: item %lu is %@ (%@)", (unsigned long)added + 2, pid, added == 0 ? @"trimmed added post" : @"copy of Reddit's pick");
+        }
         NSMutableDictionary *edge = [refEdge mutableCopy];
         edge[@"node"] = ad;
         [out addObject:edge];
@@ -824,7 +847,7 @@ static NSData *RHFilterRecommended(NSURLRequest *req, NSData *data) {
             }
             fromRest = RHAppendSubredditPosts(out, used, seeds[0], currentPost, curNsfw,
                                               [ctx[@"postType"] isKindOfClass:[NSString class]] && [ctx[@"postType"] isEqualToString:@"VIDEO"],
-                                              refEdge, refNode);
+                                              refEdge, (RH_SWIPE_TEST && same.count) ? same.firstObject[@"node"] : refNode);
             if (fromRest >= 6) {      // Reddit's own "same subreddit" pick is usually an ancient post that never plays; the subreddit list is better
                 NSMutableArray *kept = [NSMutableArray array];
                 for (id e in out) if (![same containsObject:e]) [kept addObject:e];
