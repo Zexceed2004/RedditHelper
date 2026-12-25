@@ -9,7 +9,7 @@ jobs:
   build:
     # Apple Silicon runner: Homebrew still ships prebuilt bottles here.
     # (macos-15-intel has no bottles, so brew compiled openssl/automake/etc. from source and ran ~20 min.)
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 30
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
