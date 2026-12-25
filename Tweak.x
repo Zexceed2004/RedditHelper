@@ -275,6 +275,8 @@ static NSMutableArray *gRestNodeOrder;
 static NSMutableDictionary *gRestPending;  // t5 id -> dispatch_group_t (prefetch running)
 static NSMutableDictionary *gRestStarted;  // t5 id -> NSNumber(CFAbsoluteTime)
 static NSMutableDictionary *gSeedLocks;    // t5 id -> lock object (one listing fetch per subreddit at a time)
+static NSDictionary *gLastRefEdge;         // last usable swipe-feed edge, for replies that contain none
+static NSDictionary *gLastRefNode;
 
 static NSObject *RHSeedLock(NSString *seed) {
     @synchronized (RHLock()) {
@@ -427,8 +429,10 @@ static NSArray<NSString *> *RHPickIdsRelaxed(NSArray<NSDictionary *> *posts, int
 // FeedPostDetailsByIds request with other ids. Results go into gRestNodes.
 static void RHFetchPostNodes(NSArray<NSString *> *ids) {
     NSURLRequest *tpl = nil;
-    @synchronized (RHLock()) { tpl = gDetailsTemplate; }
-    if (!tpl.HTTPBody.length || !ids.count) return;
+    NSString *auth = nil;
+    @synchronized (RHLock()) { tpl = gDetailsTemplate; auth = gAuthHeader; }
+    if (!ids.count) return;
+    if (!tpl.HTTPBody.length) { RHLog(@"swipe-rest: no FeedPostDetailsByIds request captured yet - cannot load %lu posts", (unsigned long)ids.count); return; }
     dispatch_group_t g = dispatch_group_create();
     for (NSUInteger i = 0; i < ids.count && i < 48; i += 12) {
         NSArray *chunk = [ids subarrayWithRange:NSMakeRange(i, MIN((NSUInteger)12, ids.count - i))];
@@ -442,18 +446,23 @@ static void RHFetchPostNodes(NSArray<NSString *> *ids) {
                 vars[k] = chunk; replaced = YES; break;
             }
         }
-        if (!replaced) { RHLog(@"swipe-rest: details request has no post-id list"); break; }
+        if (!replaced) { RHLog(@"swipe-rest: details request has no post-id list (variables: %@)", [[vars allKeys] componentsJoinedByString:@","]); break; }
         NSData *body = [NSJSONSerialization dataWithJSONObject:j options:0 error:nil];
         if (!body) break;
         NSMutableURLRequest *m = [tpl mutableCopy];
         m.timeoutInterval = 6;
         m.HTTPBody = body;
         [m setValue:nil forHTTPHeaderField:@"Content-Length"];
+        if (auth.length) [m setValue:auth forHTTPHeaderField:@"Authorization"];   // the captured token may have expired
         dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSData *d = RHSyncFetch(m);
             id root = d ? [NSJSONSerialization JSONObjectWithData:d options:NSJSONReadingMutableContainers error:nil] : nil;
             id posts = [root isKindOfClass:[NSDictionary class]] ? root[@"data"][@"postsInfoByIds"] : nil;
-            if (![posts isKindOfClass:[NSArray class]]) return;
+            if (![posts isKindOfClass:[NSArray class]]) {
+                NSString *head = d.length ? [[NSString alloc] initWithData:[d subdataWithRange:NSMakeRange(0, MIN((NSUInteger)200, d.length))] encoding:NSUTF8StringEncoding] : @"(no data)";
+                RHLog(@"swipe-rest: details reply unusable: %@", head);
+                return;
+            }
             @synchronized (RHLock()) {
                 if (!gRestNodes) { gRestNodes = [NSMutableDictionary dictionary]; gRestNodeOrder = [NSMutableArray array]; }
                 for (id p in posts) {
@@ -549,14 +558,17 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
         }
     }
     NSSet *refKeys = [NSSet setWithArray:[refNode allKeys]];
-    NSUInteger added = 0, dropped = 0;
+    NSUInteger added = 0, dropped = 0, misshaped = 0;
     for (NSString *pid in ids) {
         NSDictionary *node = nil;
         @synchronized (RHLock()) { node = gRestNodes[pid]; }
         if (!node || [used containsObject:pid]) continue;
         NSMutableSet *missing = [refKeys mutableCopy];
         [missing minusSet:[NSSet setWithArray:[node allKeys]]];
-        if (missing.count > 8) continue;
+        if (missing.count > 8) {
+            if (!misshaped++) RHLog(@"swipe-rest: %@ rejected, missing keys: %@", pid, [[missing allObjects] componentsJoinedByString:@","]);
+            continue;
+        }
         if (wantVideo && !RHNodeIsVideoish(node)) { dropped++; continue; }       // no Reddit-hosted video: the player would only show a spinner
         NSMutableDictionary *ad = [node mutableCopy];
         for (NSString *k in missing) ad[k] = [NSNull null];
@@ -571,6 +583,7 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
     }
     RHLog(@"swipe-rest: r/%@ nsfw=%d video=%d -> %lu posts (%lu skipped: no playable video), ready %.2fs after the request", sub ?: @"?", curNsfw, wantVideo,
           (unsigned long)added, (unsigned long)dropped, CFAbsoluteTimeGetCurrent() - started);
+    if (misshaped) RHLog(@"swipe-rest: %lu posts rejected for shape", (unsigned long)misshaped);
     // warm the cache for next time (more posts of this subreddit)
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @try { RHRestPrepare(seed, currentPost, curNsfw, wantVideo, 48); } @catch (__unused NSException *e) {}
@@ -763,6 +776,15 @@ static NSData *RHFilterRecommended(NSURLRequest *req, NSData *data) {
 
         // Reddit's recommended feed leaves out most posts of NSFW subreddits. Ask Reddit for the subreddit's own
         // posts instead and load them in the exact format the app uses for feed posts.
+        // NSFW replies can hold no usable edge at all, which used to skip the fallback. Reuse the last good shape.
+        @synchronized (RHLock()) {
+            if (refEdge) { gLastRefEdge = [refEdge copy]; gLastRefNode = refNode; }
+            else if (gLastRefEdge) {
+                refEdge = gLastRefEdge; refNode = gLastRefNode;
+                RHLog(@"filter: reply had no usable edge - using the previous edge shape");
+            } else RHLog(@"filter: reply had no usable edge and none is remembered - subreddit fallback skipped");
+        }
+
         NSUInteger fromRest = 0;
         if (kSameSubNSFWFetch && same.count < 6 && refEdge && seeds.count == 1) {
             if (curNsfw < 0 && currentPost) {
