@@ -553,7 +553,7 @@ static void RHShapeDiff(id ref, id node, NSString *path, NSMutableSet *seen, int
     if (issue && ![seen containsObject:issue]) { [seen addObject:issue]; RHLog(@"shapediff: %@", issue); }
 }
 
-// TEMPORARY test build: swipe list = Reddit's own pick, a trimmed added post, a relabelled copy of the pick. Set to 0 to restore.
+// TEMPORARY test build: swipe list = Reddit's own pick, a relabelled copy of the pick, a trimmed added post. Set to 0 to restore.
 #define RH_SWIPE_TEST 1
 
 // Returns `val` cut down to the keys that `ref` (a post from Reddit's own swipe reply) has, at every level.
@@ -621,9 +621,9 @@ static NSUInteger RHAppendSubredditPosts(NSMutableArray *out, NSMutableSet *used
         NSMutableDictionary *ad = [node mutableCopy];
         for (NSString *k in missing) ad[k] = [NSNull null];
         if (RH_SWIPE_TEST) {
-            if (added == 0) ad = RHConform(refNode, node, 0);
+            if (added == 1) ad = RHConform(refNode, node, 0);
             else { ad = [refNode mutableCopy]; ad[@"id"] = pid; ad[@"title"] = @"TEST CLONE"; }
-            RHLog(@"swipe-test: item %lu is %@ (%@)", (unsigned long)added + 2, pid, added == 0 ? @"trimmed added post" : @"copy of Reddit's pick");
+            RHLog(@"swipe-test: item %lu is %@ (%@)", (unsigned long)added + 2, pid, added == 1 ? @"trimmed added post" : @"copy of Reddit's pick");
         }
         NSMutableDictionary *edge = [refEdge mutableCopy];
         edge[@"node"] = ad;
