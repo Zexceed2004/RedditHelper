@@ -554,7 +554,7 @@ static void RHShapeDiff(id ref, id node, NSString *path, NSMutableSet *seen, int
 }
 
 // TEMPORARY test build: swipe list = Reddit's own pick, a relabelled copy of the pick, a trimmed added post. Set to 0 to restore.
-#define RH_SWIPE_TEST 1
+#define RH_SWIPE_TEST 0
 
 // Returns `val` cut down to the keys that `ref` (a post from Reddit's own swipe reply) has, at every level.
 static id RHConform(id ref, id val, int depth) {
