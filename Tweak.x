@@ -249,6 +249,14 @@ static void RHCacheNode(NSDictionary *node, BOOL isRecNode) {
     }
 }
 
+// A post whose Reddit video can be swapped for the RedGifs original (it has both links).
+static BOOL RHNodeIsRedgifs(NSDictionary *node) {
+    if (![node isKindOfClass:[NSDictionary class]]) return NO;
+    NSData *d = [NSJSONSerialization dataWithJSONObject:node options:0 error:nil];
+    NSString *s = d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
+    return [s containsString:@"redgifs.com"] && [s containsString:@"v.redd.it"];
+}
+
 static BOOL RHNodeIsVideoish(NSDictionary *node) {
     id media = node[@"media"];
     if (![media isKindOfClass:[NSDictionary class]]) return NO;
@@ -822,6 +830,16 @@ static NSData *RHFilterRecommended(NSURLRequest *req, NSData *data) {
             RHLog(@"filter: extra page %d -> +%lu same", pages, (unsigned long)(same.count - before));
         }
 
+        // Swiping from a RedGifs post: only offer other RedGifs posts.
+        NSDictionary *curNode = currentEdge[@"node"];
+        if (!curNode && currentPost) @synchronized (RHLock()) { curNode = gNodeCache[currentPost][@"n"]; }
+        BOOL curRG = RHNodeIsRedgifs(curNode);
+        if (curRG) {
+            NSMutableArray *rg = [NSMutableArray array];
+            for (NSDictionary *e in same) if (RHNodeIsRedgifs(e[@"node"])) [rg addObject:e];
+            [same setArray:rg];
+        }
+
         NSMutableArray *out = [NSMutableArray array];
         NSMutableSet *used = [NSMutableSet set];
         if (currentEdge) { [out addObject:currentEdge]; if (currentPost) [used addObject:currentPost]; }
@@ -891,6 +909,7 @@ static NSData *RHFilterRecommended(NSURLRequest *req, NSData *data) {
                 if (curNsfw >= 0 && (nsfw ? 1 : 0) != curNsfw) continue;
                 if (curNsfw < 0 && !isSame) continue;
                 if (RHNodeIsVideoish(cn) != wantVideo) continue;
+                if (curRG && (!isSame || !RHNodeIsRedgifs(cn))) continue;
                 NSMutableDictionary *ad = [cn mutableCopy];
                 NSMutableSet *missing = [refKeys mutableCopy];
                 [missing minusSet:[NSSet setWithArray:[cn allKeys]]];
@@ -915,7 +934,7 @@ static NSData *RHFilterRecommended(NSURLRequest *req, NSData *data) {
 
         // Reddit's own related posts (only the kind that matches the current post's NSFW-ness).
         BOOL usedRelated = NO;
-        if (!RH_SWIPE_TEST && same.count + fromRest + fromCache < 4 && curNsfw >= 0) {
+        if (!RH_SWIPE_TEST && same.count + fromRest + fromCache < 4 && curNsfw >= 0 && !curRG) {
             usedRelated = YES;
             NSUInteger n = 0;
             for (NSDictionary *r in related) { if (([r[@"nsfw"] boolValue] ? 1 : 0) != curNsfw) continue; [out addObject:r[@"edge"]]; if (++n >= 30) break; }
