@@ -308,6 +308,7 @@ static void RHNoteGqlRequest(NSURLRequest *req, NSString *op) {
 
 static BOOL RHIsHarvestOp(NSString *op) {
     return [op hasPrefix:@"PostInfoById"] || [op isEqualToString:@"CommentById"] || [op hasSuffix:@"FeedSdui"] ||
+           [op hasSuffix:@"ProfileFeed"] || [op hasSuffix:@"FeedElements"] ||
            [op isEqualToString:@"RecommendedMedia"] || [op isEqualToString:@"FeedPostDetailsByIds"];
 }
 
@@ -1138,12 +1139,24 @@ static dispatch_queue_t RHPrefetchQueue(void) {
 static void RHPrefetchRedgifs(NSString *rid) {
     static dispatch_semaphore_t sem;
     static dispatch_once_t t;
-    dispatch_once(&t, ^{ sem = dispatch_semaphore_create(3); });
+    dispatch_once(&t, ^{ sem = dispatch_semaphore_create(5); });
     dispatch_async(RHPrefetchQueue(), ^{
         dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
         RHLookupRedgifsSync(rid);
         dispatch_semaphore_signal(sem);
     });
+}
+
+// Finds every post (a "t3_" dictionary) in replies of any other shape, such as profile feeds.
+static void RHWalkPosts(id obj, void (^found)(NSDictionary *), int depth) {
+    if (depth > 24) return;
+    if ([obj isKindOfClass:[NSArray class]]) {
+        for (id v in obj) RHWalkPosts(v, found, depth + 1);
+    } else if ([obj isKindOfClass:[NSDictionary class]]) {
+        id pid = obj[@"id"];
+        if ([pid isKindOfClass:[NSString class]] && [pid hasPrefix:@"t3_"]) { found(obj); return; }
+        for (id v in [obj allValues]) RHWalkPosts(v, found, depth + 1);
+    }
 }
 
 static void RHIndexResponse(NSData *data) {
@@ -1161,6 +1174,14 @@ static void RHIndexResponse(NSData *data) {
         if (![j isKindOfClass:[NSDictionary class]]) return;
         id d = j[@"data"];
         id posts = d[@"postsInfoByIds"];
+        if (!posts && !d[@"recommendedMediaFeed"]) {
+            __block int mapped = 0;
+            RHWalkPosts(d, ^(NSDictionary *p) {
+                NSString *rid = RHIndexPost(p);
+                if (rid) { mapped++; note(rid); }
+            }, 0);
+            if (mapped) RHLog(@"index: %d new RedGifs posts from another feed", mapped);
+        }
         if ([posts isKindOfClass:[NSArray class]]) {
             for (id p in posts) if ([p isKindOfClass:[NSDictionary class]]) { RHCacheNode(p, NO); note(RHIndexPost(p)); RHRestWarmFromNode(p); }
         }
