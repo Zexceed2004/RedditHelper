@@ -1159,6 +1159,37 @@ static void RHWalkPosts(id obj, void (^found)(NSDictionary *), int depth) {
     }
 }
 
+// Reddit's swipe reply often lacks the RedGifs link. Load the full details of those posts and map them
+// before the app gets the list, so the first video asset is already the RedGifs original.
+static void RHResolveSwipePosts(NSData *data) {
+    @try {
+        id j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![j isKindOfClass:[NSDictionary class]]) return;
+        id edges = j[@"data"][@"recommendedMediaFeed"][@"elements"][@"edges"];
+        if (![edges isKindOfClass:[NSArray class]]) return;
+        NSMutableArray *ids = [NSMutableArray array];
+        for (id e in edges) {
+            id node = [e isKindOfClass:[NSDictionary class]] ? e[@"node"] : nil;
+            if (![node isKindOfClass:[NSDictionary class]] || ![node[@"id"] isKindOfClass:[NSString class]]) continue;
+            NSString *rid = RHIndexPost(node);
+            if (rid) RHPrefetchRedgifs(rid);
+            else if (RHNodeIsVideoish(node)) [ids addObject:node[@"id"]];
+        }
+        if (!ids.count) return;
+        RHFetchPostNodes(ids);
+        int mapped = 0;
+        for (NSString *pid in ids) {
+            NSDictionary *full = nil;
+            @synchronized (RHLock()) { full = gRestNodes[pid]; }
+            NSString *rid = full ? RHIndexPost(full) : nil;
+            if (rid) { mapped++; RHPrefetchRedgifs(rid); }
+        }
+        RHLog(@"swipe-audio: %lu posts needed details, %d new RedGifs links", (unsigned long)ids.count, mapped);
+    } @catch (NSException *e) {
+        RHLog(@"swipe-audio exception: %@", e);
+    }
+}
+
 static void RHIndexResponse(NSData *data) {
     __block int prefetch = 0;
     // Resolve the RedGifs originals of the whole page in the background (one after another),
@@ -2283,6 +2314,7 @@ static void RHInsertGifRowFallback(UIView *root) {
                     NSData *d0 = RHSyncFetch(request);
                     if (d0.length) { base = d0; effective = request; }
                 }
+                if (recommended && kRedgifsOriginal) RHResolveSwipePosts(base);
                 NSData *outData;
                 if (recommended) outData = RHFilterRecommended(effective, base);
                 else outData = filterOp ? RHFilterGraphQL(op, base) : base;
